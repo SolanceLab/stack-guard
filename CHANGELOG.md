@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.2
+
+- Windows: scheduled tasks whose program path has spaces (Program Files, a home folder with a space) are no longer reported as missing; Windows home paths are hidden as ~ regardless of letter case. Reported with a fix by Cygnus (with Aya, @ayakohi).
+- README: Windows is marked untested (macOS tested, Linux tested in CI); reports from Windows users are welcome in the issues.
+
 ## 1.10.1
 
 - The install-time `lock-check` now checks npm packages in scopes stack-guard does not know (for example @vitest) for malware, when registry.npmjs.org serves that exact version to a request without a login. A package the registry gives to anyone is public, so its name and version go to OSV.dev, and to GitHub's advisory database when OSV is down, like any other public package. A malware record exits 4 and a too-new release exits 3, as for other packages. If the registry serves the version but gives no publish time, the malware check still runs and the age is reported as not proven (exit 2, or 4 on a malware record).

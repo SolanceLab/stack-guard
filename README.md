@@ -14,7 +14,7 @@
 [![Codex](https://img.shields.io/badge/Codex-plugin-56607c)](#quick-start)
 [![macOS](https://img.shields.io/badge/macOS-tested-56607c?logo=apple&logoColor=white)](#what-you-need)
 [![Linux](https://img.shields.io/badge/Linux-tested%20in%20CI-56607c?logo=linux&logoColor=white)](https://github.com/SolanceLab/stack-guard/actions/workflows/test.yml)
-[![Windows](https://img.shields.io/badge/Windows-reported%20by%20a%20user-7d8a6a?logo=windows&logoColor=white)](https://github.com/SolanceLab/stack-guard/issues)
+[![Windows](https://img.shields.io/badge/Windows-untested-lightgrey?logo=windows&logoColor=white)](https://github.com/SolanceLab/stack-guard/issues)
 
 </div>
 
@@ -22,7 +22,7 @@ Made by House of Solance · free for noncommercial use · credit required
 
 stack-guard checks everything you build and run for known security holes, tells you in plain words, and fixes the safe ones once you say yes.
 
-> 🆕 **New in 1.10.1:** the install-time `lock-check` now checks npm packages in scopes stack-guard does not know (for example @vitest) for malware.
+> 🆕 **New in 1.10.2:** on Windows, scheduled tasks whose program sits in a folder with a space (Program Files, a home folder) are no longer reported as missing. Thanks to Cygnus and Aya.
 
 <table>
 <tr>
@@ -99,11 +99,11 @@ The secret guard hides secret values that show up in tool output and checks the 
 | `/stack-guard:watch` | Sets up the daily routine on your own computer, after your yes. |
 | Skills | `stack-guard` (where to start), `run-stack-guard`, `stack-audit`, `stack-fix`, `stack-breach-check`. |
 | Agents | `stack-auditor`, `stack-news-scout`, `stack-breach-checker` (read-only) and `stack-fixer` (only after your yes). |
-| Hooks | The secret guard (two hooks) and the daily update check; each can be switched off in Settings. |
+| Hooks | The secret guard (two hooks) and the daily update check, which says when a newer stack-guard is out (turn on auto-update for the solancelab store in `/plugin` to get it without asking); each can be switched off in Settings. |
 
 ## Limits
 
-It does not scan container images, GitHub Actions or package signatures, and it checks only the usual secret files, not every file. macOS and Linux are fully supported; Windows is best effort. The full list: [Limits](docs/limits.md).
+It does not scan container images, GitHub Actions or package signatures, and it checks only the usual secret files, not every file. macOS and Linux are fully supported; Windows is untested (reports welcome in the issues). The full list: [Limits](docs/limits.md).
 
 If OSV cannot be reached, stack-guard asks the npm registry and PyPI instead (and GitHub's malware records after an install) and says so in the report. Only when every source fails were your packages not checked that day: see [Troubleshooting](docs/troubleshooting.md).
 
