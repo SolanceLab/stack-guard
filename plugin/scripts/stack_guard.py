@@ -344,8 +344,8 @@ def update_line(short=False):
     return ("stack-guard %s is out (you have %s). Claude Code: `claude plugin marketplace update %s` then "
             "`claude plugin update stack-guard@%s` then restart, "
             "or turn on auto-update in /plugin > Marketplaces. Codex: `codex plugin marketplace upgrade %s` then "
-            "`codex plugin add stack-guard@%s`. Using the daily watch? Run /stack-guard:watch again afterwards "
-            "so it picks up the new script. The daily watch picks up the new version on its next run." % (new, VERSION, m, m, m, m))
+            "`codex plugin add stack-guard@%s`. Using the daily watch? Its script copy updates itself and runs the new version "
+            "the same morning; set it up again only if its log says the script copy or Python is missing." % (new, VERSION, m, m, m, m))
 
 
 def cmd_version_check():
@@ -828,7 +828,7 @@ def handle_file(dirpath, fn, rel, proj, inv):
     if fn == "package-lock.json":
         proj["lockfiles"].append(fn)
         parse_npm_lock(path, label, proj, inv)
-    elif fn in ("pnpm-lock.yaml", "yarn.lock"):
+    elif fn in UNREAD_LOCKS:
         proj["lockfiles"].append(fn)
         proj["not_parsed"].append("%s: listed, packages not parsed" % fn)
     elif re.fullmatch(r"requirements.*\.txt", fn):
@@ -865,7 +865,9 @@ def handle_file(dirpath, fn, rel, proj, inv):
         proj["deploy"].append(fn)
 
 
-INPUT_NAMES = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "package.json",
+UNREAD_LOCKS = ("pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
+LOCK_NAMES = ("package-lock.json", "poetry.lock", "uv.lock", "Pipfile.lock") + UNREAD_LOCKS
+INPUT_NAMES = {*LOCK_NAMES, "package.json",
                "pyproject.toml", "uv.toml", "poetry.toml", "wrangler.toml", "wrangler.jsonc", "wrangler.json", "fly.toml", "Dockerfile", "vercel.json",
                "netlify.toml", "render.yaml", "railway.json", "Procfile"}
 
@@ -942,8 +944,7 @@ def has_lockfile(folder):
         names = os.listdir(folder)
     except OSError:
         return False
-    return any(n in ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock", "Pipfile.lock")
-               or re.fullmatch(r"requirements.*\.txt", n) for n in names)
+    return any(n in LOCK_NAMES or re.fullmatch(r"requirements.*\.txt", n) for n in names)
 
 
 def lockfile_below(folder):
@@ -1029,7 +1030,6 @@ def keep_private_names(proj, inv):
 MAX_INPUT_BLOB = 20 * 1024 * 1024  # lockfiles are often far over the secret-file limit
 STALE_FETCH_DAYS = 14
 LFS_POINTER = "version https://git-lfs.github.com/spec/"
-LOCK_NAMES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock", "Pipfile.lock")
 
 
 def counted(inv):
@@ -3837,8 +3837,6 @@ def cmd_inventory(folder):
 
 
 def cmd_check(folder, notify, agents=False, due=False, pushed=False):
-    if notify:
-        refresh_script_copy()
     print("Stack Guard %s run %s, folder %s" % (VERSION, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), os.path.abspath(folder)))
     inv = build_inventory(folder, pushed=due or pushed)
     write_inventory(folder, inv, state_only=True)
@@ -4158,9 +4156,6 @@ def lock_may_look_up(eco, name, after, folder_projects, have_folder=True):
     return norm_py(name) not in {n for p in projects for n in p.get("private_py", [])}
 
 
-UNREAD_LOCKS = ("pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
-
-
 def cmd_lock_check(before_path, after_path, folder, min_hours_flag):
     kind = os.path.basename(after_path)
     if kind in UNREAD_LOCKS:
@@ -4403,7 +4398,7 @@ def newest_plugin_script():
 
 def refresh_script_copy():
     """Scheduled run: when the installed plugin holds a newer stack_guard.py than this copy, copy it over and say so.
-    Never stops the run; the next run starts on the new copy."""
+    True when it did (main then runs the new copy). Never stops the run."""
     me = os.path.abspath(__file__)
     if os.path.normcase(me) != os.path.normcase(os.path.abspath(stable_script_path())):
         return False  # only the scheduled copy refreshes itself
@@ -4413,7 +4408,7 @@ def refresh_script_copy():
         if not v or release_key(v) <= release_key(VERSION):
             return False
         install_script_copy(newest)
-        print("stack-guard: refreshed the script copy from %s to %s; the next run uses it." % (VERSION, v))
+        print("stack-guard: refreshed the script copy from %s to %s; running the new one now." % (VERSION, v))
         return True
     except OSError as e:
         print("stack-guard: could not refresh the script copy (%s)." % e)
@@ -4770,7 +4765,7 @@ def cmd_watch_install(folder, hhmm, yes, agents=True):
         print("Nothing installed. Add --yes to install it.")
         return 0
     ok = apply_plan(plan, False)
-    print("Script copy refreshed at %s. Run watch-install --yes again after an update to bring it to the schedule." % stable_script_path())
+    print("Script copy refreshed at %s. It updates itself and runs the new version the same morning; set the watch up again only if the log says the script copy or Python is missing." % stable_script_path())
     print("Each run is logged to %s" % plan["log"])
     legacy = remove_legacy(platform_name(), os.path.abspath(folder)) if ok else None
     if legacy:
@@ -4917,6 +4912,10 @@ def main(argv=None):
         if a.cmd == "inventory":
             return cmd_inventory(a.folder)
         if a.cmd == "check":
+            # before the due stamp, so the new copy runs this same check; the env flag allows one restart only
+            if a.notify and not os.environ.get("STACK_GUARD_RERUN") and refresh_script_copy():
+                sys.stdout.flush()
+                return subprocess.call([sys.executable, stable_script_path()] + (sys.argv[1:] if argv is None else argv), env=dict(os.environ, STACK_GUARD_RERUN="1"))
             if a.due is not None and not check_is_due(a.folder, a.due):
                 return 0
             return cmd_check(a.folder, a.notify, a.agents and not a.no_agents, due=a.due is not None,

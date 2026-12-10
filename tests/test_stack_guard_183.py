@@ -99,7 +99,8 @@ class UpdateNotice183(unittest.TestCase):
         long_line, short = sg.update_line(), sg.update_line(short=True)
         long_line.encode("ascii")
         short.encode("ascii")
-        self.assertIn("Using the daily watch? Run /stack-guard:watch again afterwards", long_line)
+        self.assertIn("Using the daily watch? Its script copy updates itself and runs the new version the same morning", long_line)
+        self.assertNotIn("watch again", long_line)
 
 
 class UpdateCheckHook183(unittest.TestCase):

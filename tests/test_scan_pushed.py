@@ -114,6 +114,29 @@ class Repos(Base):
         return "\n".join(self.net.sent)
 
 
+class BunLocks(Repos):
+    def test_bun_only_project_on_disk_is_listed_not_parsed(self):
+        write(self.folder, "bunapp/bun.lock", "{}")
+        inv = sg.build_inventory(self.folder)
+        self.assertEqual([(p["path"], p["lockfiles"]) for p in inv["projects"]], [("bunapp", ["bun.lock"])])
+        self.assertIn("bun.lock: listed, packages not parsed", inv["projects"][0]["not_parsed"])
+        self.assertIn("bun.lock", sg.render_inventory(inv))
+        self.check()
+        self.assertIn("bun.lock: listed, packages not parsed", self.report())
+
+    def test_binary_bun_lockb_in_the_pushed_branch_is_listed_and_nothing_private_leaves(self):
+        d = self.repo("bunapp", {})
+        with open(os.path.join(d, "bun.lockb"), "wb") as fh:
+            fh.write(b"#!/usr/bin/env bun\n\x00\xff\xfe@acme-private/secretlib\x00")
+        self.commit(d, {})
+        self.pushed(d)
+        os.remove(os.path.join(d, "bun.lockb"))  # only the pushed copy has it, so it is read with git cat-file
+        rep, _ = self.check("--pushed")
+        self.assertIn("bun.lockb: listed, packages not parsed", self.report())
+        self.assertEqual(rep["findings"], [])
+        self.assertNotIn("secretlib", self.sent())
+
+
 class Worktrees(Repos):
     def test_sibling_worktree_folder_is_not_a_second_project(self):
         d = self.repo("app", {"package-lock.json": lock(("lodash", "4.17.20"))})

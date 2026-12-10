@@ -13,7 +13,7 @@ import time
 
 SECRET_SHAPES = [
     ("GitHub token", r"(?:ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_]{20,}"),
-    ("API key", r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),
+    ("API key", r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\[nrt])|(?<=[0-9;\[]m)|(?<=\\u[0-9A-Fa-f]{4}))sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),  # not mid-word
     ("Slack token", r"xox[abpr]-[A-Za-z0-9-]{10,}"),
     ("AWS key", r"AKIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[0-9A-Za-z_-]{35}"),
@@ -23,6 +23,8 @@ SECRET_SHAPES = [
     ("password in a URL", r"https?://[^/\s:@]+:[^/\s@]+@"),
     ("bearer token", r"(?i)(?<=bearer )[A-Za-z0-9._~+/-]{16,}=*"),
 ]
+# An sk- match with hyphens and no capital is a link or word slug, unless it holds 6 digits or 16 hex characters in a row, or a whole Langfuse key.
+SLUG = re.compile(r"(?!.*(?:[0-9]{6}|[0-9a-f]{16}|sk-lf-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}))sk-[a-z0-9_]*-[a-z0-9_-]*")
 # A value of any shape, given under a secret-sounding name: `-e HA_TOKEN=...`, `"apiKey": "..."`, `--password ...`.
 # The name stays visible, the value goes (a quoted value up to its closing quote, spaces included).
 # Skips $VAR references, bare numbers, and values already redacted. Name parts are capped at 64 characters so the
@@ -158,20 +160,19 @@ class TranscriptUnreadable(Exception):
 
 def last_assistant_text(path):
     last = ""
-    if True:
-        for line in transcript_lines(path):
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            msg = e.get("message") if isinstance(e, dict) else None
-            if e.get("type") == "assistant" and isinstance(msg, dict):
-                c = msg.get("content")
-                if isinstance(c, str):
-                    last = c
-                elif isinstance(c, list):
-                    last = "\n".join(b.get("text", "") for b in c
-                                     if isinstance(b, dict) and b.get("type") == "text")
+    for line in transcript_lines(path):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        msg = e.get("message") if isinstance(e, dict) else None
+        if e.get("type") == "assistant" and isinstance(msg, dict):
+            c = msg.get("content")
+            if isinstance(c, str):
+                last = c
+            elif isinstance(c, list):
+                last = "\n".join(b.get("text", "") for b in c
+                                 if isinstance(b, dict) and b.get("type") == "text")
     return last
 
 
@@ -179,9 +180,10 @@ def redact(obj, found):
     """Copy of a tool result with every secret-shaped string replaced; kinds go into found."""
     if isinstance(obj, str):
         for kind, rx in SECRET_SHAPES:
-            obj, n = re.subn(rx, "[REDACTED %s]" % kind, obj)
-            if n:
+            new = re.sub(rx, lambda m: m[0] if kind == "API key" and SLUG.fullmatch(m[0]) else "[REDACTED %s]" % kind, obj)
+            if new != obj:
                 found.append(kind)
+            obj = new
         hidden = []
         obj = NAMED_SECRET.sub(lambda m: hide_named(m, hidden), obj)
         if hidden:
@@ -214,7 +216,7 @@ def stop(data):
         return
     text = last_assistant_text(data["transcript_path"])
     for kind, rx in SECRET_SHAPES:
-        if re.search(rx, text):
+        if any(kind != "API key" or not SLUG.fullmatch(m[0]) for m in re.finditer(rx, text)):
             print(json.dumps({"decision": "block", "reason": (
                 "stack-guard secret guard: your last reply contains what looks like a %s. "
                 "Do not repeat it. Tell the user now, in one line, that a %s appeared in this chat "
@@ -223,8 +225,8 @@ def stop(data):
 
 
 SCRIPT_TOKEN = re.compile(r"(?:.*/)?stack_guard\.py")
-OWN_SKILLS = ("run-stack-guard", "stack-audit", "stack-fix")
-OWN_AGENTS = ("stack-auditor", "stack-fixer", "stack-news-scout")
+OWN_SKILLS = ("run-stack-guard", "stack-audit", "stack-breach-check", "stack-fix")
+OWN_AGENTS = ("stack-auditor", "stack-breach-checker", "stack-fixer", "stack-news-scout")
 INTERPRETER = re.compile(r"python[\d.]*")
 COMMAND_TAG = re.compile(r"<command-name>\s*/?([^<\s]*)")
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
@@ -315,15 +317,14 @@ def entry_is_use(entry):
 
 
 def marker_in_file(path):
-    """Read the transcript as JSONL; skill listings, reminders and prose never count. Bad lines are skipped."""
-    if True:  # whole file within the size/time caps: a full scan of a 373 MB transcript takes ~1.3 s
-        for line in transcript_lines(path, binary=True):
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(entry, dict) and entry_is_use(entry):
-                return True
+    """Read the transcript as JSONL; skill listings, reminders and prose never count. Bad lines are skipped. The whole file is read within the size/time caps: a full scan of a 373 MB transcript takes ~1.3 s."""
+    for line in transcript_lines(path, binary=True):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry_is_use(entry):
+            return True
     return False
 
 
