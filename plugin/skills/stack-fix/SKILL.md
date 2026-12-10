@@ -11,6 +11,8 @@ Goal: close the holes without breaking anything, and leave a clear trail. The us
 
 ## Before touching a project
 
+**Where did the finding come from?** A report from the daily check may describe the pushed branch, not the folder you are about to edit: each project finding in the report's `.json` has `source`, saying where the dependency file behind it was read (`folder`, or a branch and commit such as `origin/main@1a2b3c`), and, when only a local copy has it, `copy`. Before editing, confirm the same package and version are in this folder's own lockfile. When they are not, change nothing: report that the finding belongs to the pushed branch (or to the other copy) and name it. Never switch branches, pull or fetch to reach it.
+
 0. **Whose code is it?** Tests and builds execute the project's own scripts. For the user's own projects that is normal. For a project they did not write (a cloned repo, a template, a download: check `git remote -v` and the README), ask before running anything in it, and skip it without a yes.
 1. **Clean start.** `git status --short` must be empty, not counting `.stack-guard/` and a `STACK-INVENTORY.md` that stack-guard made (ignore those two lines when reading it). When it shows other changes, skip the project and say why ("has unsaved work, left alone so nothing of yours gets mixed in"). Not a git repo → work on a copy instead: copy the project (without `node_modules`/`.venv`) to a scratch folder, fix there, and hand the user the changed files.
 2. **Backup.** Copy every lockfile and manifest you may change (`package.json`, the lockfile, `requirements*.txt`, `pyproject.toml`, `poetry.lock`, `uv.lock`) to a scratch folder.

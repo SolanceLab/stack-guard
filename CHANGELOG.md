@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The scheduled check (`check --due`) now judges each git project by its pushed default branch (`origin/HEAD`), read from what is already on your computer: nothing is fetched or checked out. The report names the branch and commit it read and the last fetch date (or "unknown"), warns when that date is more than 14 days old, and says when your folder differs. A manual `check` still reads your folders; `check --pushed` reads the pushed branch.
+- Linked git worktrees are no longer counted as separate projects when their main folder is also scanned. The report says how many were not counted. Submodules and plain copied folders are still counted.
+- Problems found only in a checkout or worktree are listed under "Only in a local copy". Known malicious releases there are still counted and announced. A private index or private package named in any copy keeps those names on your computer.
+- A project read a different way than last time (pushed branch, folder, grouped worktree, or only partly) is left out of "fixed" and "new" that day, and the report says how many (malicious releases are always announced). Expect lower totals on the first run: the check changed, nothing was fixed.
+- If a pushed branch cannot be read (no `origin`, `origin/HEAD` not set, a partial clone), the folder is checked instead and the report says so.
+- A secret file committed in several worktrees of one repository is listed once.
+- Some existing daily checks keep reading folders until you run `/stack-guard:watch` again: every Windows task set up before this change, and Mac or Linux entries set up before 1.8.1. New Windows tasks pass `--pushed`.
+- Notifications count known malicious releases every time, and name them when there is no earlier check to compare with.
+
 ## 1.10.2
 
 - Windows: scheduled tasks whose program path has spaces (Program Files, a home folder with a space) are no longer reported as missing; Windows home paths are hidden as ~ regardless of letter case. Reported with a fix by Cygnus (with Aya, @ayakohi).

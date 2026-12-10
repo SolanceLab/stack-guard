@@ -9,7 +9,9 @@ Python 3.9+, standard library only. Run:  python3 stack_guard.py <command> [fold
                          runtime support dates (endoflife.date); writes a dated report
   check --notify         also send a desktop notification (and a webhook if you set one)
   check --agents         also run a news-search agent and a plain-words explainer (your own claude or codex CLI)
-  check --due HH:MM      scheduled run: exits at once unless the daily check at that time has not started yet
+  check --due HH:MM      scheduled run: exits at once unless the daily check at that time has not started yet;
+                         git projects are judged by their pushed default branch (as last fetched, nothing is fetched)
+  check --pushed         the same reading of the pushed default branch, in a manual run
   lock-check BEFORE AFTER  age + malware check of every version a lockfile gained (exit 0 clean, 3 too new, 4 malicious, 2 not proven)
   version-check          say whether a newer stack-guard is out (asks GitHub once a day, sends nothing about you)
   webhook-set [folder]   read a Discord or Slack webhook address from stdin and keep it outside the project
@@ -440,6 +442,12 @@ def npm_mcp_names(inv):
     return {m["unpinned_package"] for m in inv["mcp"] if m.get("unpinned") and m.get("command") in ("npx", "bunx")}
 
 
+def private_py_names(inv):
+    """Python names that any scanned copy marks private, including folders that make no project row of their own
+    (a lone pyproject.toml, say)."""
+    return {n for p in inv["projects"] for n in p.get("private_py", [])} | set(inv.get("private_py_names", []))
+
+
 def lockfile_public_npm(inv):
     """Exact npm names with proof of being public: in a project's lockfile packages (fetched from registry.npmjs.org)
     and not marked private in any project."""
@@ -462,7 +470,7 @@ def shareable(f, inv):
         private = {n for p in inv["projects"] for n in p["private_npm"]}
         return f["package"] not in private and npm_name_public(f["package"])
     if f.get("ecosystem") == "PyPI":
-        return norm_py(f["package"]) not in {n for p in inv["projects"] for n in p.get("private_py", [])}
+        return norm_py(f["package"]) not in private_py_names(inv)
     return True
 
 
@@ -975,8 +983,13 @@ def scan_projects(root, inv):
                     deeper = os.path.join(rel, d) if rel != "." else d
                     inv["too_deep"].append(deeper.replace(os.sep, "/"))
             kept = []
+        if os.path.lexists(os.path.join(dirpath, ".git")):
+            inv.setdefault("git_tops", []).append(dirpath)
         dirnames[:] = kept
         proj = new_project(rel)
+        found = [fn for fn in sorted(filenames) if is_input_file(fn)]
+        if found:
+            inv.setdefault("inputs", {})[rel] = found
         for fn in sorted(filenames):
             if is_input_file(fn) and note_outside(os.path.join(dirpath, fn), root, inv):
                 continue
@@ -986,13 +999,362 @@ def scan_projects(root, inv):
         if proj["private_index"]:
             private_dirs.add(rel)
             inv.setdefault("private_dirs", []).append(rel)  # kept (as a list, for the saved inventory) so service venvs can be judged later
-        if proj["lockfiles"] or proj["deploy"] or proj["packages"]:
-            for venv in (".venv", "venv"):
-                v = venv_python_version(os.path.join(dirpath, venv))
-                if v:
-                    proj["runtimes"].append({"name": "python", "version": v, "source": "%s virtualenv" % venv, "exact": True})
-                    break
+        if is_project(proj):
+            add_venv_runtime(proj, dirpath)
             inv["projects"].append(proj)
+        else:
+            keep_private_names(proj, inv)
+
+
+def is_project(proj):
+    return bool(proj["lockfiles"] or proj["deploy"] or proj["packages"])
+
+
+def add_venv_runtime(proj, folder):
+    for venv in (".venv", "venv"):
+        v = venv_python_version(os.path.join(folder, venv))
+        if v:
+            proj["runtimes"].append({"name": "python", "version": v, "source": "%s virtualenv" % venv, "exact": True})
+            break
+
+
+def keep_private_names(proj, inv):
+    """A folder that is not listed as a project can still name a private package, and that must not be forgotten."""
+    if proj["private_py"]:
+        inv.setdefault("private_py_names", []).extend(proj["private_py"])
+
+
+# ---------------------------------------------------------------- inventory: worktree copies and the pushed default branch
+
+MAX_INPUT_BLOB = 20 * 1024 * 1024  # lockfiles are often far over the secret-file limit
+STALE_FETCH_DAYS = 14
+LFS_POINTER = "version https://git-lfs.github.com/spec/"
+LOCK_NAMES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "uv.lock", "Pipfile.lock")
+
+
+def counted(inv):
+    """The projects that make up the rows and headline numbers. The others are copies of one of these (a linked
+    worktree, or a checkout that the pushed branch replaced); they stay in inv["projects"] so their private
+    settings still count and their problems still show."""
+    return [p for p in inv["projects"] if "copy_of" not in p]
+
+
+def holds_index_setting(fn):
+    """A file that can name a private Python index or a private package source."""
+    return fn in ("uv.toml", "poetry.toml", "pyproject.toml", "Pipfile.lock") or fn.startswith(".env") \
+        or bool(re.fullmatch(r"requirements.*\.txt", fn))
+
+
+def git_dirs(git, top):
+    """(git dir, common git dir) when `top` really is the top of a repository, else None."""
+    code, out = git_run(git, top, ["rev-parse", "--git-dir", "--git-common-dir", "--show-prefix"])
+    lines = out.splitlines()
+    if code != 0 or len(lines) != 2:  # a third line is a prefix: git answered for a repository further up
+        return None
+    return tuple(os.path.realpath(os.path.join(top, x)) for x in lines)
+
+
+def is_linked_worktree(dirs):
+    """By git's own structure, never by folder name. A submodule has one and the same git dir, so it does not match."""
+    git_dir, common = dirs
+    return git_dir != common and os.path.dirname(git_dir) == os.path.join(common, "worktrees")
+
+
+def is_submodule(git, top):
+    code, out = git_run(git, top, ["rev-parse", "--show-superproject-working-tree"])
+    return code == 0 and bool(out)
+
+
+def main_checkout(git, top):
+    """The main working folder of a linked worktree (git lists it first), or None for a bare repository."""
+    code, out = git_run(git, top, ["worktree", "list", "--porcelain"])
+    block = out.split("\n\n", 1)[0].splitlines() if code == 0 else []
+    if not block or not block[0].startswith("worktree ") or "bare" in block:
+        return None
+    return block[0][len("worktree "):]
+
+
+def nearest_top(folder, tops):
+    d = os.path.normpath(folder)
+    while True:
+        if d in tops:
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
+def enclosing_repo(folder):
+    """The nearest folder at or above `folder` that holds a .git entry, or None."""
+    d = os.path.normpath(folder)
+    while not os.path.lexists(os.path.join(d, ".git")):
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+    return d
+
+
+def last_fetch(common):
+    """Date of the newest FETCH_HEAD, or None when git has no record. A hint only: it does not prove which branch was refreshed."""
+    times = []
+    for path in [os.path.join(common, "FETCH_HEAD")] + glob.glob(os.path.join(glob.escape(common), "worktrees", "*", "FETCH_HEAD")):
+        try:
+            times.append(os.path.getmtime(path))
+        except OSError:
+            pass
+    return datetime.date.fromtimestamp(max(times)).isoformat() if times else None
+
+
+def pushed_tree(git, top):
+    """What the pushed default branch holds, read from what is already on this computer (nothing is fetched and nothing
+    is checked out). Returns (info, None), or (None, why it could not be read)."""
+    if is_partial_clone(git, top):
+        return None, "it is a partial clone, and reading it could need a download"
+    code, ref = git_run(git, top, ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"])
+    if code != 0 or not ref.startswith("refs/remotes/origin/"):
+        code, remotes = git_run(git, top, ["remote"])
+        if code == 0 and "origin" in remotes.split():
+            return None, "origin/HEAD is not set (git remote set-head origin <branch> sets it)"
+        return None, "it has no remote named origin"
+    code, commit = git_run(git, top, ["rev-parse", "-q", "--verify", ref + "^{commit}"])
+    if code != 0 or not commit:
+        return None, "the branch origin/HEAD points to is not on this computer"
+    code, listing = git_run(git, top, ["ls-tree", "-r", "-l", "-z", "--full-tree", commit])
+    if code != 0:
+        return None, "its file list could not be read"
+    code, index = git_run(git, top, ["ls-files", "-z"])
+    if code != 0:
+        return None, "the folder's list of tracked files could not be read"
+    entries = []
+    for item in listing.split("\0"):
+        meta, tab, path = item.partition("\t")
+        fields = meta.split()
+        if tab and len(fields) == 4 and fields[1] == "blob":
+            entries.append((path, fields[0], fields[2], int(fields[3]) if fields[3].isdigit() else -1))
+    return {"ref": safe_path(ref[len("refs/remotes/"):]), "commit": commit, "entries": entries, "tracked": set(index.split("\0"))}, None
+
+
+def read_pushed(git, root, top, tops, tree, inv):
+    """Projects of one repository as its pushed default branch has them. Tracked inputs come from that branch;
+    untracked and ignored ones (a local .env, say) and virtualenvs still come from the folder.
+    Returns (projects, private folders, differs): differs is True when the folder's tracked inputs are not the pushed ones."""
+    files, private, differs = {}, set(), False
+    for path, mode, oid, size in tree["entries"]:
+        parts = path.split("/")
+        fn = parts[-1]
+        if not is_input_file(fn):
+            continue
+        if any(x in ("", ".", "..") for x in parts) or "\\" in path or not path.isprintable() or "`" in path:
+            inv["ref_notes"].append("`%s` in the pushed branch has an unsafe path and was not read." % safe_path(path))
+            if holds_index_setting(fn):  # which folder it covers is unclear, so it covers the whole repository
+                where = os.path.relpath(top, root)
+                private.add("." if where.startswith("..") else where)
+            continue
+        rel = os.path.relpath(os.path.join(top, *parts[:-1]), root)  # the folder may sit inside a larger repository
+        below = [] if rel == "." else rel.split(os.sep)
+        if any(x == ".." for x in below):  # outside the scanned folder
+            continue
+        if any(x.startswith(".") or x in SKIP_DIRS for x in below):
+            continue
+        if len(below) > MAX_DEPTH:
+            deeper = "/".join(below[:MAX_DEPTH + 1])
+            if (fn in LOCK_NAMES or re.fullmatch(r"requirements.*\.txt", fn)) and deeper not in inv["too_deep"]:
+                inv["too_deep"].append(deeper)
+            continue
+        if nearest_top(os.path.join(root, rel), tops) != top:  # a submodule or another repository sits there
+            continue
+        files.setdefault(rel, {})[fn] = (mode, oid, size)
+    on_disk = {rel: names for rel, names in inv.get("inputs", {}).items() if nearest_top(os.path.join(root, rel), tops) == top}
+
+    def tracked_here(rel, fn):
+        return os.path.relpath(os.path.join(root, rel, fn), top).replace(os.sep, "/") in tree["tracked"]
+
+    projects = []
+    with tempfile.TemporaryDirectory(prefix="stack-guard-ref-") as tmp:
+        n = 0
+        for rel in sorted(set(files) | set(on_disk)):
+            proj, here = new_project(rel), files.get(rel, {})
+            local = [fn for fn in on_disk.get(rel, []) if fn not in here and not tracked_here(rel, fn)]
+            if any(fn not in here and tracked_here(rel, fn) for fn in on_disk.get(rel, [])):
+                differs = True
+            # pushed files first, so a package that both a pushed and a local file name is labelled as pushed
+            for fn in sorted(set(here) | set(local), key=lambda x: (x not in here, x)):
+                if fn not in here:
+                    if is_inside(os.path.join(root, rel, fn), root):
+                        handle_file(os.path.join(root, rel), fn, rel, proj, inv)
+                    continue
+                mode, oid, size = here[fn]
+                problem, text = None, None
+                if mode not in ("100644", "100755"):
+                    problem = "is a symbolic link"
+                elif size < 0 or size > MAX_INPUT_BLOB:
+                    problem = "is too large to read"
+                else:
+                    code, text = git_run(git, top, ["cat-file", "blob", oid])
+                    if code != 0:
+                        problem = "could not be read"
+                    elif text.startswith(LFS_POINTER):
+                        problem = "is a git LFS pointer, not the file"
+                if not problem:
+                    n += 1
+                    folder = os.path.join(tmp, str(n))
+                    try:
+                        os.mkdir(folder)
+                        with open(os.path.join(folder, fn), "w", encoding="utf-8") as fh:
+                            fh.write(text)
+                    except OSError:
+                        problem = "could not be read"
+                disk = os.path.join(root, rel, fn)
+                if not os.path.isfile(disk) or is_link(disk) or (not problem and read_text(disk).strip() != text.strip()):
+                    differs = True
+                if problem:
+                    shown = fn if rel == "." else "%s/%s" % (rel.replace(os.sep, "/"), fn)
+                    inv["ref_notes"].append("`%s` in %s %s (not checked)." % (safe_path(shown), tree["ref"], problem))
+                    inv["partial"].append(rel)
+                    if holds_index_setting(fn):  # an unread setting could name a private index: no Python name from here is sent
+                        private.add(rel)
+                    continue
+                before = len(proj["packages"])
+                failed = (len(inv["unreadable"]), len(proj["not_parsed"]))
+                handle_file(folder, fn, rel, proj, inv)
+                for x in proj["packages"][before:]:
+                    x["source"] = "%s@%s" % (tree["ref"], tree["commit"][:12])
+                if failed != (len(inv["unreadable"]), len(proj["not_parsed"])):
+                    inv["partial"].append(rel)
+                    if holds_index_setting(fn):
+                        private.add(rel)
+            if proj["private_index"]:
+                private.add(rel)
+            if is_project(proj):
+                add_venv_runtime(proj, os.path.join(root, rel))
+                proj["pushed"] = True
+                projects.append(proj)
+            else:
+                keep_private_names(proj, inv)
+    return projects, private, differs
+
+
+def group_repositories(root, inv, pushed):
+    """Mark copies, and with `pushed` add each repository's pushed default branch as the counted version.
+    No project is ever removed. With no git, or on any git error, a folder stays counted as it is."""
+    inv.update({"repos": [], "worktrees": {}, "ref_notes": [], "partial": []})
+    walked = [os.path.normpath(t) for t in inv.pop("git_tops", [])]
+    outer = enclosing_repo(root)
+    tops = set(walked) | ({outer} if outer else set())
+    git = outside_tool("git", root) if tops else None
+    if pushed and tops and not git:
+        inv["ref_notes"].append("git was not found, so the pushed branches were not read; folders were checked instead.")
+    if not git:
+        inv.pop("inputs", None)
+        return
+    info = {t: git_dirs(git, t) for t in sorted(tops)}
+    if pushed:
+        for t in sorted(t for t in tops if not info[t]):
+            if any(nearest_top(os.path.join(root, p["path"]), tops) == t for p in inv["projects"]):
+                where = os.path.relpath(t, root)
+                inv["ref_notes"].append("`%s`: git could not read this repository, so the folder was checked instead (not fully "
+                                        "checked)." % safe_path("." if where.startswith("..") else where))
+    tops = {t for t in tops if info[t]}
+    real = {os.path.realpath(t): t for t in walked if t in tops}
+    anchor = {}  # a folded worktree -> the folder it is a copy of
+    for t in sorted(tops):
+        if is_linked_worktree(info[t]):
+            main = main_checkout(git, t)
+            main = real.get(os.path.realpath(main)) if main else None
+            if main and main != t:
+                anchor[t] = main
+
+    def shown(top):
+        rel = os.path.relpath(top, root)
+        return "." if rel.startswith("..") else rel
+
+    projects = list(inv["projects"])
+    private, read = set(), {}
+    if pushed:
+        for t in sorted(tops):
+            if t in anchor or is_submodule(git, t):  # a submodule is pinned by its parent, so its folder is what counts
+                continue
+            common = info[t][1]
+            tree, why = pushed_tree(git, t)
+            if why:
+                if any(nearest_top(os.path.join(root, p["path"]), tops) == t for p in projects):
+                    inv["ref_notes"].append("`%s`: the pushed branch could not be read because %s, so the folder was checked "
+                                            "instead (not fully checked)." % (safe_path(shown(t)), why))
+                continue
+            found, hidden, differs = read_pushed(git, root, t, tops, tree, inv)
+            private |= hidden
+            read[t] = tree
+            if not found and not any(nearest_top(os.path.join(root, p["path"]), tops) == t for p in projects):
+                continue
+            inv["projects"].extend(found)
+            code, branch = git_run(git, t, ["symbolic-ref", "-q", "--short", "HEAD"])
+            code2, counts = git_run(git, t, ["rev-list", "--left-right", "--count", "%s...HEAD" % tree["commit"]])
+            behind, ahead = (int(x) for x in counts.split()) if code2 == 0 and len(counts.split()) == 2 else (None, None)
+            inv["repos"].append({"path": safe_path(shown(t)), "ref": tree["ref"], "commit": tree["commit"][:12],
+                                 "branch": safe_path(branch) if code == 0 else None, "behind": behind, "ahead": ahead,
+                                 "differs": differs, "fetched": last_fetch(common)})
+
+    def folded_at(top):
+        """The folded worktree this folder belongs to, if any (a submodule inside a worktree copy is part of the copy)."""
+        if top in anchor:
+            return top
+        if top and anchor and is_submodule(git, top):
+            up = nearest_top(os.path.dirname(top), tops)
+            return folded_at(up) if up else None
+        return None
+
+    for p in projects:
+        folder = os.path.normpath(os.path.join(root, p["path"]))
+        top = nearest_top(folder, tops)
+        copy = folded_at(top)
+        if copy:
+            p["copy_of"] = os.path.normpath(os.path.join(shown(anchor[copy]), os.path.relpath(folder, copy)))
+        elif top in read:
+            p["copy_of"], p["checkout"] = p["path"], True
+    for t, a in anchor.items():
+        inv["worktrees"][shown(a)] = inv["worktrees"].get(shown(a), 0) + 1
+
+    # a setting in any copy counts for every copy: a name is private if any copy says so
+    def logical(rel):
+        folder = os.path.normpath(os.path.join(root, rel))
+        for w in sorted(anchor, key=len, reverse=True):
+            if folder == w or folder.startswith(w + os.sep):
+                return os.path.normpath(os.path.join(shown(anchor[w]), os.path.relpath(folder, w)))
+        return rel
+
+    private |= {logical(d) for d in inv.get("private_dirs", [])}
+    private |= {p.get("copy_of", p["path"]) for p in inv["projects"] if p["private_index"]}
+    # worktrees of one repository share their settings even when none is folded (the main folder is outside the scan)
+    family = {}
+    for t in tops:
+        family.setdefault(info[t][1], []).append(t)
+    for d in list(private):
+        folder = os.path.normpath(os.path.join(root, d))
+        for t in tops:
+            if folder == t or folder.startswith(t + os.sep):
+                for other in family[info[t][1]]:
+                    rel = os.path.relpath(os.path.join(other, os.path.relpath(folder, t)), root)
+                    if rel != ".." and not rel.startswith(".." + os.sep):
+                        private.add(rel)
+    number = {common: i for i, common in enumerate(sorted(family))}  # which folders share a repository, without its path
+    for p in inv["projects"]:
+        where = p.get("copy_of", p["path"])
+        top = nearest_top(os.path.normpath(os.path.join(root, p["path"])), tops)
+        if top:
+            p["repo"] = number[info[top][1]]
+        if any(x in private for x in ancestors(where) + [where]):
+            p["private_index"] = True
+    if private:
+        dirs = set(inv.get("private_dirs", [])) | private
+        for w, a in anchor.items():
+            for d in private:
+                rel = os.path.relpath(os.path.join(root, d), a)
+                if rel != ".." and not rel.startswith(".." + os.sep):
+                    dirs.add(os.path.normpath(os.path.join(shown(w), rel)))
+        inv["private_dirs"] = sorted(dirs)
+    inv.pop("inputs", None)
 
 
 # ---------------------------------------------------------------- inventory: MCP servers
@@ -1715,7 +2077,7 @@ def venv_names_may_be_public(vdir, root, inv):
     if not is_inside(vdir, root):
         return False
     containing = [p for p in inv.get("projects", []) if is_inside(vdir, os.path.join(root, p["path"]))]
-    if not containing or any(p.get("private_index") for p in containing):
+    if not any(not p.get("pushed") for p in containing) or any(p.get("private_index") for p in containing):
         return False
     private_dirs = set(inv.get("private_dirs", []))
     rel = os.path.relpath(vdir, root)
@@ -1766,7 +2128,7 @@ def check_service(s, root, inv):
             home = re.search(r"^\s*home\s*=\s*(.+?)\s*$", read_text(cfg), re.M)
             if home and not os.path.isdir(home.group(1)):
                 flags.append("broken")
-            private_py_all = {n for proj in inv.get("projects", []) for n in proj.get("private_py", [])}
+            private_py_all = private_py_names(inv)
             if venv_names_may_be_public(vdir, root, inv):
                 pkgs = [(n, v) for n, v in venv_packages(vdir) if valid_name("PyPI", n) and valid_version(v) and norm_py(n) not in private_py_all]
             else:  # fail closed: names go online only for a venv inside a listed project with no private index anywhere above it
@@ -2107,7 +2469,9 @@ def scan_committed_secrets(root, inv):
         res["not_checked"].append("Secrets committed to git: git was not found on this computer, so the secret files were not checked.")
         return res
     dirs = [root] + [os.path.join(root, p["path"]) for p in inv["projects"] if p["path"] not in (".", "")]
-    scanned, seen_files = [], set()
+    scanned, seen_files, seen_blobs, seen_paths = [], set(), set(), set()
+    linked = {os.path.join(root, p["path"]) for p in inv["projects"] if "copy_of" in p and p["copy_of"] != p["path"]}
+    dirs.sort(key=lambda d: d in linked)  # main checkouts first, so a file is named where it normally lives
     for d in dirs:
         if not os.path.isdir(d) or is_link(d):
             continue
@@ -2131,6 +2495,10 @@ def scan_committed_secrets(root, inv):
             continue
         tracked = [x for x in out.split("\0") if x]
         tracked_set = set(tracked)
+        code, out = git_run(git, d, ["rev-parse", "--git-common-dir", "--show-prefix"])
+        lines = out.splitlines() if code == 0 else []
+        common = os.path.realpath(os.path.join(d, lines[0])) if lines else top
+        prefix = lines[1] if len(lines) > 1 else ""
         has_head = git_run(git, d, ["rev-parse", "--verify", "-q", "HEAD"])[0] == 0
         partial = is_partial_clone(git, d)
         if partial:
@@ -2145,6 +2513,11 @@ def scan_committed_secrets(root, inv):
             seen_files.add(key)
             if is_link(full):
                 continue
+            code, blob_id = git_run(git, d, ["rev-parse", "-q", "--verify", "HEAD:./%s" % rel])
+            if code == 0 and blob_id:
+                if (common, prefix + rel, blob_id) in seen_blobs:
+                    continue  # another worktree of this repository holds the very same committed file
+                seen_blobs.add((common, prefix + rel, blob_id))
             # the committed copy (HEAD), never the working folder: an uncommitted edit or a newly staged file was not committed
             status, text = read_blob(git, d, "HEAD:./%s" % rel)
             if status == "too_large":
@@ -2163,7 +2536,7 @@ def scan_committed_secrets(root, inv):
             if names:
                 since = [""] if partial else first_commit(git, d, rel)
                 res["findings"].append({"file": safe_path(os.path.relpath(full, root)), "keys": names, "since": since[0],
-                                        "date": since[1] if len(since) > 1 else "", "tracked": True})
+                                        "date": since[1] if len(since) > 1 else "", "tracked": True, "at": (common, prefix + rel)})
                 continue
             if partial:
                 continue
@@ -2171,9 +2544,10 @@ def scan_committed_secrets(root, inv):
             if skipped:
                 res["not_checked"].append("Secrets committed to git: `%s` has %d older revisions that were not opened (only the newest %d were), so a secret replaced long ago could be missed."
                                           % (safe_path(os.path.relpath(full, root)), skipped, HISTORY_REVS_MAX))
-            if past:
+            if past and (common, prefix + rel) not in seen_paths:
+                seen_paths.add((common, prefix + rel))
                 res["findings"].append({"file": safe_path(os.path.relpath(full, root)), "keys": past[0], "since": past[1], "date": past[2],
-                                        "tracked": True, "past": True})
+                                        "tracked": True, "past": True, "at": (common, prefix + rel)})
         if partial:
             continue
         code, out = git_run(git, d, ["-c", "core.quotepath=off", "log", "--all", "--relative", "--format=@%h", "--name-only"], timeout=HISTORY_TIMEOUT)
@@ -2187,10 +2561,18 @@ def scan_committed_secrets(root, inv):
                 if len(old) >= HISTORY_PATHS_MAX:
                     break
         for rel in old:
+            if (common, prefix + rel) in seen_paths:
+                continue
+            seen_paths.add((common, prefix + rel))
             since = first_commit(git, d, rel)
             res["findings"].append({"file": safe_path(os.path.relpath(os.path.join(d, rel), root)), "keys": [], "since": since[0],
-                                    "date": since[1] if len(since) > 1 else "", "tracked": False})
+                                    "date": since[1] if len(since) > 1 else "", "tracked": False, "at": (common, prefix + rel)})
     # shortcut: only the scanned folder and its projects are asked; a repo nested elsewhere with no lockfile is not seen
+    held = {f["at"] for f in res["findings"] if f["tracked"] and not f.get("past")}
+    # a file one worktree holds now is not also listed as "committed earlier" from another worktree of the same repository
+    res["findings"] = [f for f in res["findings"] if f["at"] not in held or f["tracked"] and not f.get("past")]
+    for f in res["findings"]:
+        del f["at"]
     return res
 
 
@@ -2214,11 +2596,12 @@ def committed_lines(res):
 
 # ---------------------------------------------------------------- inventory: build and write
 
-def build_inventory(folder):
+def build_inventory(folder, pushed=False):
     root = os.path.abspath(folder)
     inv = {"generated": today(), "folder": os.path.basename(root), "projects": [], "mcp": [],
            "runtimes": [], "unreadable": [], "too_deep": [], "tools": [], "tool_envs": [], "outside": []}
     scan_projects(root, inv)
+    group_repositories(root, inv, pushed)
     scan_mcp(root, inv)
     scan_tools(root, inv)
     scan_services(root, inv)
@@ -2227,14 +2610,29 @@ def build_inventory(folder):
         code, out = run_cmd([exe, "--version"]) if exe else (127, "")
         inv["runtimes"].append({"name": name, "version": first_version(out) if code == 0 else None,
                                 "source": "this computer", "exact": True})
-    for p in inv["projects"]:
+    has = {}
+    for p in counted(inv):
         inv["runtimes"].extend(p["runtimes"])
+        has.setdefault(p["path"], set()).update((r["name"], r["version"]) for r in p["runtimes"])
+    for p in inv["projects"]:
+        if "copy_of" not in p:
+            continue
+        seen = has.setdefault(p["copy_of"], set())
+        for r in p["runtimes"]:
+            if (r["name"], r["version"]) not in seen:  # a version only a local copy has
+                seen.add((r["name"], r["version"]))
+                inv["runtimes"].append(dict(r, source="%s, local copy in %s" % (r["source"], safe_path(p["path"])), local=True))
     return inv
 
 
 def inventory_counts(inv):
-    pk = sum(len(p["packages"]) for p in inv["projects"])
-    return len(inv["projects"]), pk, sum(len(p["deploy"]) for p in inv["projects"]), len(inv["mcp"])
+    rows = counted(inv)
+    pk = sum(len(p["packages"]) for p in rows)
+    return len(rows), pk, sum(len(p["deploy"]) for p in rows), len(inv["mcp"])
+
+
+def worktree_lines(worktrees):
+    return ["`%s`: %d worktree cop%s not counted." % (safe_path(k), n, "y" if n == 1 else "ies") for k, n in sorted(worktrees.items())]
 
 
 def state_dir(folder, *parts):
@@ -2280,16 +2678,18 @@ def render_inventory(inv):
     L = [INV_WARNING, "", "# Stack inventory", "",
          "Made by stack-guard on %s for `%s`. It lists names and versions only: no keys, no secrets." % (inv["generated"], inv["folder"]),
          "", "## Projects", ""]
-    if inv["projects"]:
+    if counted(inv):
         L += ["| Folder | Lockfiles | Packages (live / dev) | Deploy config found |", "|---|---|---|---|"]
-        for p in inv["projects"]:
+        for p in counted(inv):
             live = sum(1 for x in p["packages"] if not x["dev"])
             L.append("| `%s` | %s | %d / %d | %s |" % (p["path"], ", ".join(p["lockfiles"]) or "none", live,
                                                        len(p["packages"]) - live, "yes" if p["deploy"] else "no"))
     else:
         L.append("No projects found.")
+    if inv.get("worktrees"):
+        L += [""] + ["- " + x for x in worktree_lines(inv["worktrees"])]
     L += ["", "## Deploy configs", "", "A deploy file exists here. That does not prove the thing is live.", ""]
-    rows = ["- `%s`: %s" % (p["path"], d) for p in inv["projects"] for d in p["deploy"]]
+    rows = ["- `%s`: %s" % (p["path"], d) for p in counted(inv) for d in p["deploy"]]
     L += rows or ["None found."]
     L += ["", "## MCP servers", "", "Names and commands only. Never keys or settings.", ""]
     for m in inv["mcp"]:
@@ -2312,10 +2712,10 @@ def render_inventory(inv):
     L += ["", "## Runtimes", ""]
     for r in inv["runtimes"]:
         L.append("- %s %s (%s)" % (r["name"], r["version"] or "not found", r["source"]))
-    for p in inv["projects"]:
+    for p in counted(inv):
         if p.get("engines_node"):
             L.append("- node `%s` wanted by `%s` (package.json engines)" % (p["engines_node"], p["path"]))
-    skipped = ["`%s`: %s" % (p["path"], n) for p in inv["projects"] for n in p["not_parsed"]]
+    skipped = ["`%s`: %s" % (p["path"], n) for p in counted(inv) for n in p["not_parsed"]]
     skipped += ["`%s`: could not be read" % u for u in inv["unreadable"]]
     skipped += ["folder deeper than %d levels: `%s` (%s)" % (MAX_DEPTH, d, DEEPER_HOW) for d in inv.get("too_deep", [])]
     skipped += [OUTSIDE_NOTE % o for o in inv.get("outside", [])]
@@ -2507,10 +2907,11 @@ def collect_targets(inv, stats=None):
     t = []
     private_seen, invalid, by_computer = set(), 0, 0
     private_all = {n for p in inv["projects"] for n in p["private_npm"]}
-    private_py_all = {n for p in inv["projects"] for n in p.get("private_py", [])}
+    private_py_all = private_py_names(inv)
     proven = lockfile_public_npm(inv)
     computer_index = global_private_index()
-    for p in inv["projects"]:
+    for i, p in sorted(enumerate(inv["projects"]), key=lambda x: "copy_of" in x[1]):  # counted rows first
+        where = "%s%d" % (COPY_MARK, i) if "copy_of" in p else p["path"]
         for x in p["packages"]:
             if re.match(r"\d", x["version"]):
                 if x["ecosystem"] == "npm" and x["name"] in private_all:
@@ -2525,7 +2926,7 @@ def collect_targets(inv, stats=None):
                     invalid += 1
                     continue
                 t.append({"ecosystem": x["ecosystem"], "name": x["name"], "version": x["version"],
-                          "project": p["path"], "dev": x["dev"], "deploy": bool(p["deploy"])})
+                          "project": where, "dev": x["dev"], "deploy": bool(p["deploy"])})
     for m in inv["mcp"]:
         if m["package"]:
             k = m["package"]
@@ -2533,9 +2934,9 @@ def collect_targets(inv, stats=None):
             if k["ecosystem"] == "npm" and (k["name"] in private_all or not (npm_name_public(k["name"]) or k["name"] in proven)):
                 private_seen.add(k["name"])
                 continue
-            if k["ecosystem"] == "PyPI" and computer_index:
+            if k["ecosystem"] == "PyPI" and (computer_index or norm_py(k["name"]) in private_py_all):
                 private_seen.add(norm_py(k["name"]))
-                by_computer += 1
+                by_computer += computer_index
                 continue
             if not (valid_name(k["ecosystem"], k["name"]) and valid_version(k["version"].lstrip("v"))):
                 invalid += 1
@@ -2552,6 +2953,54 @@ def collect_targets(inv, stats=None):
         stats["private"], stats["invalid"] = len(private_seen), invalid
         stats["computer_index"] = bool(by_computer)
     return t
+
+
+COPY_MARK = "\0copy:"  # no folder name can hold a NUL
+
+
+def fold_copies(findings, inv):
+    """(findings that count, problems only a local copy has). A copy's problem that the counted version also has is
+    dropped, identical copies are reported once, and a malicious release in any copy always counts."""
+    source = {(p["path"], x["ecosystem"], x["name"], x["version"]): x.get("source", "folder")
+              for p in counted(inv) for x in p["packages"]}
+    main, local, seen, copies = [], [], set(), []
+    repos = {p["path"]: p["repo"] for p in inv["projects"] if "repo" in p}
+    for f in findings:
+        if f["project"].startswith(COPY_MARK):
+            copies.append(f)
+            continue
+        what = (f["project"], f["ecosystem"], f["package"], f["version"])
+        if not (f.get("tool") or f.get("service")) and what in source:
+            f["source"] = source[what]
+        if not (f.get("tool") or f.get("service")) and f["project"] in repos:
+            f["repo"] = repos[f["project"]]
+        seen.add((f["project"], f["ecosystem"], f["package"], f["version"], f["id"]))
+        main.append(f)
+    for f in copies:
+        p = inv["projects"][int(f["project"][len(COPY_MARK):])]
+        what = (p["copy_of"], f["ecosystem"], f["package"], f["version"], f["id"])
+        if what in seen:
+            continue
+        seen.add(what)
+        f = dict(f, project=p["copy_of"], source="folder", copy=p["path"], checkout=bool(p.get("checkout")),
+                 key="|".join([p["copy_of"], "local-copy"] + list(what[1:])))
+        if "repo" in p:
+            f["repo"] = p["repo"]
+        (main if f["severity"] == "MALICIOUS" else local).append(f)
+    return main, local
+
+
+def one_per_release(findings):
+    """For alerts: a malicious release that several folders of one repository hold is announced once. Report rows stay."""
+    seen, out = set(), []
+    for f in findings:
+        if f["severity"] == "MALICIOUS" and "repo" in f:
+            what = (f["repo"], f["ecosystem"], f["package"], f["version"])
+            if what in seen:
+                continue
+            seen.add(what)
+        out.append(f)
+    return out
 
 
 def get_vuln(vid, cache_dir):
@@ -2801,16 +3250,48 @@ def skip_notes(skipped):
     return out
 
 
+def version_lines(repos):
+    """One line per repository whose pushed branch was read: which commit, how old the data is, how the folder differs."""
+    out = []
+    for r in repos:
+        line = "`%s`: read %s at %s, last fetch %s." % (r["path"], r["ref"], r["commit"], r["fetched"] or "unknown")
+        if r["differs"] or r["ahead"] or r["behind"]:
+            where = "on `%s`" % r["branch"] if r["branch"] else "at a detached commit"
+            apart = "" if r["ahead"] is None else ", %d behind and %d ahead of %s" % (r["behind"], r["ahead"], r["ref"])
+            line += " The folder differs: checked out %s%s%s." % (where, apart, "; its lockfiles or manifests are not the pushed ones" if r["differs"] else "")
+        if r["fetched"]:
+            age = (datetime.date.fromisoformat(today()) - datetime.date.fromisoformat(r["fetched"])).days
+            if age > STALE_FETCH_DAYS:
+                line += " **Warning: the last fetch was %d days ago, so what is pushed may be newer.**" % age
+        out.append(line)
+    return out
+
+
+def read_ways(inv):
+    """How each project was read: "pushed", "folder" or "copy" (a folded worktree), marked when only partly read."""
+    ways, partial = {}, set(inv.get("partial", []))
+    for p in inv["projects"]:
+        way = "copy" if p.get("copy_of", p["path"]) != p["path"] else "pushed" if p.get("pushed") or p.get("checkout") else "folder"
+        ways[p["path"]] = way + (", partly" if p["path"] in partial else "")
+    return ways
+
+
 def make_report(inv, findings, errors, osv_ok, skipped=None, source="OSV"):
+    findings, local = fold_copies(findings or [], inv)
     counts = OrderedDict()
-    for f in findings or []:
+    for f in findings:
         c = counts.setdefault(f["project"], {k: 0 for k in SEV_ORDER})
         c[f["severity"]] += 1
-    unreadable = ["%s could not be read" % u for u in inv["unreadable"]]
+    unreadable = ["%s could not be read" % u for u in OrderedDict.fromkeys(inv["unreadable"])]
     unreadable += ["folder deeper than %d levels: %s (%s)" % (MAX_DEPTH, d, DEEPER_HOW) for d in inv.get("too_deep", [])]
-    unreadable += [OUTSIDE_NOTE % o for o in inv.get("outside", [])]
-    not_parsed = ["%s: %s" % (p["path"], n) for p in inv["projects"] for n in p["not_parsed"]]
-    return {"date": today(), "folder": inv["folder"], "osv_ok": osv_ok, "findings": findings or [],
+    unreadable += [OUTSIDE_NOTE % o for o in OrderedDict.fromkeys(inv.get("outside", []))]
+    unreadable += inv.get("ref_notes", [])
+    not_parsed = ["%s: %s" % (p["path"], n) for p in counted(inv) for n in p["not_parsed"]]
+    not_parsed += ["%s (local copy): %s" % (p["path"], n) for p in inv["projects"] if "copy_of" in p
+                   for n in p["not_parsed"] if "%s: %s" % (p["copy_of"], n) not in not_parsed]
+    return {"date": today(), "folder": inv["folder"], "osv_ok": osv_ok, "findings": findings,
+            "local_findings": local, "versions": version_lines(inv.get("repos", [])),
+            "worktrees": worktree_lines(inv.get("worktrees", {})), "targets": read_ways(inv),
             "runtimes": [r for r in inv["runtimes"] if r["version"]],
             "mcp": [dict(m, news_proof=mcp_news_proof(m, lockfile_public_npm(inv))) for m in inv["mcp"]],
             "tools": inv.get("tools", []), "tool_envs": inv.get("tool_envs", []),
@@ -2844,30 +3325,43 @@ def finding_text(f):
     return "%s %s: %s, %s (%s)" % (f["package"], f["version"], f["severity"], clean_line(f.get("summary") or "", 200) or "no summary available", safe_id(f.get("id")))
 
 
+REREAD_NOTE = "%d projects were read a different way than last time, so their changes are not compared today."
+
+
 def diff_reports(prev, cur, prev_problem=None):
     d = {"first": prev is None, "notes": [], "new": [], "fixed": [], "runtimes": [], "mcp": [], "services": []}
     if prev_problem:
         d["notes"].append(prev_problem)
     if prev is None:
         return d
+    now = cur.get("targets") or {}
+    was = prev["targets"] if "targets" in prev else dict.fromkeys(now, "folder")  # older reports read folders
+    reread = {p for p, way in was.items() if now.get(p, "folder") != way}
     if cur["osv_ok"] and prev.get("osv_ok"):
         pk = {f["key"]: f for f in prev["findings"]}
         ck = {f["key"]: f for f in cur["findings"]}
-        d["new"] = [{"text": finding_text(f), "where": f["project"], "key": k} for k, f in ck.items() if k not in pk]
-        d["new_keys"] = [k for k in ck if k not in pk]
+        # a malicious release is announced however its project was read
+        fresh = [k for k, f in ck.items() if k not in pk and (f["severity"] == "MALICIOUS" or f["project"] not in reread)]
+        d["new"] = [{"text": finding_text(ck[k]), "where": ck[k]["project"], "key": k} for k in fresh]
+        d["new_keys"] = fresh
         cov = {tuple(c) for c in cur["checked"]} if cur.get("source", "OSV") != "OSV" and "checked" in cur else None
         # a partial second source cannot show a problem as fixed for a package it never checked
         d["fixed"] = [{"text": finding_text(f), "where": f["project"]} for k, f in pk.items() if k not in ck
+                      and f["project"] not in reread
                       and (cov is None or (f["ecosystem"], f["package"], f["version"]) in cov)]
     else:
         d["not_compared"] = True
         d["notes"].append("Security problems could not be compared, because OSV was not reachable in one of the two checks.")
 
+    if reread:
+        d["notes"].append(REREAD_NOTE % len(reread))
+
     def rt(r):
         return "%s %s|%s" % (r["name"], r["version"], r["source"])
     old_rt = {rt(r) for r in prev.get("runtimes", []) if r.get("status") == "unsupported"}
     d["runtimes"] = [{"text": "%s %s is no longer supported%s" % (r["name"], r["version"], " (ended %s)" % r["eol"] if r.get("eol") else ""),
-                      "where": r["source"]} for r in cur["runtimes"] if r.get("status") == "unsupported" and rt(r) not in old_rt]
+                      "where": r["source"]} for r in cur["runtimes"] if r.get("status") == "unsupported" and rt(r) not in old_rt
+                     and not (r.get("local") and any(x.startswith("%s %s|" % (r["name"], r["version"])) for x in old_rt))]
     if "services" in prev:  # an older report never recorded them, so the first run only starts the list
         old_svc = {service_key(s) for s in prev["services"]}
         d["services"] = [{"text": "%s (%s)" % (service_line(s), s["where"]), "where": s["where"]} for s in cur.get("services", [])
@@ -2905,11 +3399,13 @@ def group_findings(findings):
     rows = []
     for (proj, name, ver), items in groups.items():
         top = max(items, key=lambda f: SEV_ORDER[f["severity"]])
+        copy = "" if "copy" not in top else " Only in the %s `%s`, not in the counted version." % (
+            "checkout" if top.get("checkout") else "worktree copy", safe_path(top["copy"]))
         fixed = sorted({x for f in items for x in (f.get("fixed") or []) if valid_version(x)}, key=vkey)
         rows.append((SEV_ORDER[top["severity"]], "- **%s %s** in `%s`: %s, %d advisor%s. %s (%s). %s" % (
             name, ver, proj, top["severity"], len(items), "y" if len(items) == 1 else "ies", clean_line(top.get("summary") or "", 200) or "no summary available",
             ", ".join(safe_id(f.get("id")) for f in items[:3]) + (" and more" if len(items) > 3 else ""),
-            "Fixed in: " + ", ".join(fixed[-4:]) if fixed else "No fixed version is listed yet.")))
+            "Fixed in: " + ", ".join(fixed[-4:]) if fixed else "No fixed version is listed yet.") + copy))
     return [r[1] for r in sorted(rows, key=lambda r: -r[0])]
 
 
@@ -2956,7 +3452,14 @@ def render_report(rep, diff):
         L += ["## \U0001F534 Reachable from the internet through a tunnel", "",
               "A tunnel config on this computer sends the internet to these. Check they are meant to be public and up to date.", ""]
         L += ["- " + service_line(s) for s in tunnel] + [""]
-    L += ["Folder: `%s`" % rep["folder"], "", "## New since last check", ""]
+    L += ["Folder: `%s`" % rep["folder"], ""]
+    if rep.get("versions"):
+        L += ["## Which version was checked", "",
+              "The pushed default branch, as this computer last saw it. Nothing was fetched.", ""]
+        L += ["- " + x for x in rep["versions"]] + [""]
+    if rep.get("worktrees"):
+        L += ["- " + x for x in rep["worktrees"]] + [""]
+    L += ["## New since last check", ""]
     L += diff_lines(diff, True)
     L += ["", "## 🔴 Fix first", "", "High or critical problems in live packages of a project that has a deploy config.", ""]
     L += group_findings(red) or [none_line(rep)]
@@ -2964,6 +3467,11 @@ def render_report(rep, diff):
     L += committed_lines({"findings": rep.get("committed_secrets") or []}) or ["None found in the usual secret files."]
     L += ["- " + n for n in rep.get("committed_notes", [])]
     L += ["", "## 🟠 Also worth fixing", ""] + (group_findings(rest) or [none_line(rep)])
+    if rep.get("local_findings"):
+        L += ["", "## Only in a local copy", "",
+              "Found in a checkout or worktree on this computer, not in the version counted above. It may still be what is "
+              "installed or running here, or what was deployed without a push.", ""]
+        L += group_findings(rep["local_findings"])
     L += ["", "## \U0001F7E0 Services", "",
           "Background services on this computer (launchd, systemd, cron, scheduled tasks), most exposed first."]
     svc_lines = services_section(rep) + ([""] if services_section(rep) and service_findings else []) + group_findings(service_findings)
@@ -3008,7 +3516,8 @@ def render_report(rep, diff):
     for proj, c in rep["counts"].items():
         L.append("- `%s`: %s" % (proj, ", ".join("%d %s" % (n, k.lower()) for k, n in c.items() if n)))
     if not rep["counts"]:
-        L.append(("No known problems found." if not uncovered(rep, "all") else "No known problems among what was checked (see Not checked below).")
+        L.append(("No known problems in the counted versions (see Only in a local copy)." if rep.get("local_findings") else
+                  "No known problems found." if not uncovered(rep, "all") else "No known problems among what was checked (see Not checked below).")
                  if rep["osv_ok"] else "Not checked (see below).")
     L += ["", "## Not checked", ""] + (["- " + n for n in rep["not_checked"]] or ["Everything was checked."])
     L += ["- " + n for n in rep.get("agent_notes", []) if n not in rep["not_checked"]]
@@ -3018,10 +3527,18 @@ def render_report(rep, diff):
 def notify_text(rep, diff, prev=None, hidden=frozenset()):
     """hidden: finding keys whose package names must not leave the machine (see shareable)."""
     head = "Stack Guard %s: " % rep["date"]
+    found = {f["key"]: f for f in rep.get("findings", [])}
+    new = [found.get(x.get("key")) for x in diff["new"]]
+    kept = {f["key"] for f in one_per_release([f for f in new if f])}
+    repeated = {f["key"] for f in new if f} - kept
     if diff["first"]:
         head += "first check done"
     else:
-        head += "%d new, %d fixed, %d runtime, %d MCP" % (len(diff["new"]), len(diff["fixed"]), len(diff["runtimes"]), len(diff["mcp"]))
+        head += "%d new, %d fixed, %d runtime, %d MCP" % (len(diff["new"]) - len(repeated), len(diff["fixed"]), len(diff["runtimes"]), len(diff["mcp"]))
+    bad = [f for f in rep.get("findings", []) if f["severity"] == "MALICIOUS"]
+    if bad:
+        head += "; %d known malicious release(s)" % len(one_per_release(bad))
+    unlisted = bad if diff["first"] or diff.get("not_compared") else []  # no comparison, so "new" cannot carry them
     n_cs = len(rep.get("committed_secrets") or [])
     if n_cs:
         head += "; %d secret file(s) committed to git" % n_cs
@@ -3032,8 +3549,10 @@ def notify_text(rep, diff, prev=None, hidden=frozenset()):
     if rep["not_checked"]:
         head += "; some things were not checked"
     new_keys = {x["key"] for x in diff["new"] if x.get("key")}
-    hit = any(f["key"] in new_keys and (f["severity"] == "MALICIOUS" or f["severity"] in HIGH_SEVS and f["deploy"] and not f["dev"]) for f in rep.get("findings", []))
-    lines = ([rep.get("update_short") or rep["update"]] if rep.get("update") else []) + [head] + ["- " + x["text"] for x in diff["new"] if x.get("key") not in hidden][:9]
+    hit = bool(unlisted) or any(f["key"] in new_keys and (f["severity"] == "MALICIOUS" or f["severity"] in HIGH_SEVS and f["deploy"] and not f["dev"]) for f in rep.get("findings", []))
+    lines = ([rep.get("update_short") or rep["update"]] if rep.get("update") else []) + [head] + (
+        ["- " + finding_text(f) for f in one_per_release([f for f in unlisted if f["key"] not in hidden])]
+        + ["- " + x["text"] for x in diff["new"] if x.get("key") not in hidden and x.get("key") not in repeated])[:9]
     if hit:
         lines.append("Run /stack-guard to check whether these were used against you.")
     for title, key in (("News", "news"), ("Meaning", "explain")):
@@ -3169,7 +3688,7 @@ def ordered_components(inv):
     then MCP SDKs and servers, then each project's direct production dependencies (npm from the public registry;
     PyPI only when the project names no private index). Every line passes valid_component. Not capped."""
     out = ["%s %s" % (r["name"], r["version"]) for r in inv["runtimes"] if r["version"]]
-    hosts = sorted({h for p in inv["projects"] for d in p["deploy"] for h in ("Cloudflare", "Fly.io", "Vercel", "Netlify", "Render", "Railway", "Docker")
+    hosts = sorted({h for p in counted(inv) for d in p["deploy"] for h in ("Cloudflare", "Fly.io", "Vercel", "Netlify", "Render", "Railway", "Docker")
                     if h.lower().split(".")[0] in d.lower()})
     out += ["hosted on " + h for h in hosts]
     proven = lockfile_public_npm(inv)
@@ -3180,8 +3699,9 @@ def ordered_components(inv):
             out.append("%s %s (npm, MCP server)" % (k["name"], k["version"]))
         elif not k and m["unpinned_package"] and m["unpinned_package"] in npm_mcp_names(inv) and mcp_news_proof(m, proven):
             out.append("%s (npm, MCP server, no fixed version)" % m["unpinned_package"])
-    for p in inv["projects"]:
-        direct, private = set(p["direct_npm"]), set(p["private_npm"])
+    private = {n for p in inv["projects"] for n in p["private_npm"]}
+    for p in counted(inv):
+        direct = set(p["direct_npm"])
         for x in sorted(p["packages"], key=lambda x: x["name"]):
             if x["dev"]:
                 continue
@@ -3316,11 +3836,11 @@ def cmd_inventory(folder):
     return 0
 
 
-def cmd_check(folder, notify, agents=False, due=False):
+def cmd_check(folder, notify, agents=False, due=False, pushed=False):
     if notify:
         refresh_script_copy()
     print("Stack Guard %s run %s, folder %s" % (VERSION, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), os.path.abspath(folder)))
-    inv = build_inventory(folder)
+    inv = build_inventory(folder, pushed=due or pushed)
     write_inventory(folder, inv, state_only=True)
     errors = []
     skipped = {}
@@ -3337,7 +3857,9 @@ def cmd_check(folder, notify, agents=False, due=False):
     rep = make_report(inv, findings, errors, findings is not None, skipped, source)
     if source != "OSV":
         rep["checked"] = sorted(list(c) for c in checked)  # what the fallback really covered; used to judge "fixed"
-        miss = [t for t in targets if (t["ecosystem"], t["name"], t["version"]) not in checked]
+        rows = {(t["ecosystem"], t["name"], t["version"]) for t in targets if not t["project"].startswith(COPY_MARK)}
+        miss = [t for t in targets if (t["ecosystem"], t["name"], t["version"]) not in checked
+                and not (t["project"].startswith(COPY_MARK) and (t["ecosystem"], t["name"], t["version"]) in rows)]
         rep["uncovered"] = {"all": len(miss), "tool": sum(1 for t in miss if t.get("tool") and not t.get("service")),
                             "main": sum(1 for t in miss if not t.get("tool") and not t.get("service")),
                             "service": sum(1 for t in miss if t.get("service"))}  # per-section: no false all-clear
@@ -3363,7 +3885,7 @@ def cmd_check(folder, notify, agents=False, due=False):
     write_file(os.path.join(reports, rep["date"] + ".md"), render_report(rep, diff))
     write_file(os.path.join(reports, rep["date"] + ".json"), json.dumps(rep, indent=1))
     sev = [f for f in rep["findings"] if f["severity"] in HIGH_SEVS]
-    n_bad = sum(1 for f in rep["findings"] if f["severity"] == "MALICIOUS")
+    n_bad = sum(1 for f in one_per_release(rep["findings"]) if f["severity"] == "MALICIOUS")
     n_cs = len(rep["committed_secrets"])
     if not rep["osv_ok"]:
         print("Stack Guard check %s: packages NOT checked, OSV could not be reached (see docs/troubleshooting.md)." % rep["date"])
@@ -3380,6 +3902,16 @@ def cmd_check(folder, notify, agents=False, due=False):
         holes = service_holes(rep)
         print("Background services: %d found, %d need a look (see the report)." % (
             n_svc, sum(1 for s in rep["services"] if service_rank(s, s["label"] in holes) is not None)))
+    if rep["versions"]:
+        print("Pushed branch read for %d repositor%s, as last fetched (nothing was fetched)." % (
+            len(rep["versions"]), "y" if len(rep["versions"]) == 1 else "ies"))
+        for line in rep["versions"]:
+            if "differs" in line or "Warning" in line:
+                print(line.replace("**", ""))
+    for line in rep["worktrees"]:
+        print(line)
+    if rep["local_findings"]:
+        print("Only in a local copy: %d known problem(s), not in the numbers above (see the report)." % len(rep["local_findings"]))
     print("Report: %s/reports/%s.md" % (STATE_DIR, rep["date"]))
     if rep.get("update"):
         print(rep["update"])
@@ -3476,8 +4008,7 @@ def lookup_source(eco, name, folder=None):
         return None
     key = norm_py(name)
     known = {norm_py(x["name"]) for p in projects for x in p["packages"] if x["ecosystem"] == "PyPI"}
-    private = {n for p in projects for n in p.get("private_py", [])}
-    if key in private:
+    if key in private_py_names(inv):
         return None
     if key in known:
         return ""
@@ -3653,7 +4184,10 @@ def cmd_lock_check(before_path, after_path, folder, min_hours_flag):
     if not changed and not moved:
         print("No added or changed versions.")
         return 0
-    folder_projects = build_inventory(folder)["projects"] if folder else []
+    folder_projects = []
+    if folder:
+        inv = build_inventory(folder)
+        folder_projects = inv["projects"] + [{"private_npm": [], "private_py": inv.get("private_py_names", [])}]
     hours, now = min_release_hours(min_hours_flag), datetime.datetime.now(datetime.timezone.utc)
     private, public, not_served = 0, [], 0
     results = {}
@@ -4061,6 +4595,8 @@ def watch_plan(plat, folder, hhmm, agents=True, installing=True):
     argv = [py, stable_script_path(), "check", "--notify"]
     if plat in ("darwin", "linux"):
         argv += ["--due", "%02d:%02d" % (hour, minute)]
+    else:
+        argv.append("--pushed")  # no --due on Windows yet; the daily task must still judge the pushed branch
     if agents and find_agent_cli(root):
         argv.append("--agents")
     argv.append(root)
@@ -4347,6 +4883,8 @@ def main(argv=None):
     c.add_argument("--agents", action="store_true", help="also run the news scout and the explainer")
     c.add_argument("--no-agents", action="store_true", help="turn the agents off (wins over --agents)")
     c.add_argument("--due", default=None, metavar="HH:MM", help="scheduled run: do nothing unless the daily check at this time has not started yet")
+    c.add_argument("--pushed", action="store_true",
+                   help="judge git projects by their pushed default branch (origin/HEAD as last fetched), as the scheduled check does")
     for name in ("webhook-set", "webhook-remove"):
         sub.add_parser(name).add_argument("folder", nargs="?", default=".")
     w = sub.add_parser("watch-install")
@@ -4381,7 +4919,8 @@ def main(argv=None):
         if a.cmd == "check":
             if a.due is not None and not check_is_due(a.folder, a.due):
                 return 0
-            return cmd_check(a.folder, a.notify, a.agents and not a.no_agents, due=a.due is not None)
+            return cmd_check(a.folder, a.notify, a.agents and not a.no_agents, due=a.due is not None,
+                             **({"pushed": True} if a.pushed else {}))
         if a.cmd == "webhook-set":
             return cmd_webhook_set(a.folder)
         if a.cmd == "webhook-remove":
