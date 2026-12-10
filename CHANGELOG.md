@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Daily watch: after a plugin update the script copy updates itself and runs the new version in the same run, not the next morning. The first update to this version still takes effect the following morning, because the older copy does that step.
-- Secret guard: link and file names such as `sk-hynix-...` or `desk-organizer-...` are no longer taken for `sk-` API keys.
+- Secret guard: words such as `desk-organizer-...`, and `http(s)` link paths such as `/sk-hynix-...`, are no longer taken for `sk-` API keys.
 - Secret guard: it now also switches on for the `stack-breach-check` skill and the `stack-breach-checker` agent.
 - Bun lockfiles (`bun.lock`, `bun.lockb`) are listed in the check and inventory as "listed, packages not parsed", so a bun-only project is no longer left out.
 - The scheduled check (`check --due`) now judges each git project by its pushed default branch (`origin/HEAD`), read from what is already on your computer: nothing is fetched or checked out. The report names the branch and commit it read and the last fetch date (or "unknown"), warns when that date is more than 14 days old, and says when your folder differs. A manual `check` still reads your folders; `check --pushed` reads the pushed branch.

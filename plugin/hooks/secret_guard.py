@@ -13,7 +13,7 @@ import time
 
 SECRET_SHAPES = [
     ("GitHub token", r"(?:ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_]{20,}"),
-    ("API key", r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\[nrt])|(?<=[0-9;\[]m)|(?<=\\u[0-9A-Fa-f]{4}))sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),  # not mid-word
+    ("API key", r"(?:(?<![A-Za-z0-9])|(?<=%[0-9A-Fa-f]{2})|(?<=\\[nrt])|(?<=[0-9;\[]m)|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\x[0-9A-Fa-f]{2}))sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),  # not mid-word
     ("Slack token", r"xox[abpr]-[A-Za-z0-9-]{10,}"),
     ("AWS key", r"AKIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[0-9A-Za-z_-]{35}"),
@@ -23,8 +23,8 @@ SECRET_SHAPES = [
     ("password in a URL", r"https?://[^/\s:@]+:[^/\s@]+@"),
     ("bearer token", r"(?i)(?<=bearer )[A-Za-z0-9._~+/-]{16,}=*"),
 ]
-# An sk- match with hyphens and no capital is a link or word slug, unless it holds 6 digits or 16 hex characters in a row, or a whole Langfuse key.
-SLUG = re.compile(r"(?!.*(?:[0-9]{6}|[0-9a-f]{16}|sk-lf-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}))sk-[a-z0-9_]*-[a-z0-9_-]*")
+# Only in an http(s) link path is a hyphenated, lowercase sk- match a slug, unless it holds 6 digits or 16 hex characters in a row, or a whole Langfuse key.
+SLUG = re.compile(r"https?://(?:[^\s/?#]*@)?[^\s/?#@:][^\s/?#@]*/(?:[^\s?#]*/)?(?=sk-)(?!.*(?:[0-9]{6}|[0-9a-f]{16}|sk-lf-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}))sk-[a-z0-9_]*-[a-z0-9_-]*")
 # A value of any shape, given under a secret-sounding name: `-e HA_TOKEN=...`, `"apiKey": "..."`, `--password ...`.
 # The name stays visible, the value goes (a quoted value up to its closing quote, spaces included).
 # Skips $VAR references, bare numbers, and values already redacted. Name parts are capped at 64 characters so the
@@ -180,7 +180,7 @@ def redact(obj, found):
     """Copy of a tool result with every secret-shaped string replaced; kinds go into found."""
     if isinstance(obj, str):
         for kind, rx in SECRET_SHAPES:
-            new = re.sub(rx, lambda m: m[0] if kind == "API key" and SLUG.fullmatch(m[0]) else "[REDACTED %s]" % kind, obj)
+            new = re.sub(rx, lambda m: m[0] if kind == "API key" and SLUG.fullmatch(m.string[:m.end()].rsplit(None, 1)[-1]) else "[REDACTED %s]" % kind, obj)
             if new != obj:
                 found.append(kind)
             obj = new
@@ -216,7 +216,7 @@ def stop(data):
         return
     text = last_assistant_text(data["transcript_path"])
     for kind, rx in SECRET_SHAPES:
-        if any(kind != "API key" or not SLUG.fullmatch(m[0]) for m in re.finditer(rx, text)):
+        if any(kind != "API key" or not SLUG.fullmatch(text[:m.end()].rsplit(None, 1)[-1]) for m in re.finditer(rx, text)):
             print(json.dumps({"decision": "block", "reason": (
                 "stack-guard secret guard: your last reply contains what looks like a %s. "
                 "Do not repeat it. Tell the user now, in one line, that a %s appeared in this chat "

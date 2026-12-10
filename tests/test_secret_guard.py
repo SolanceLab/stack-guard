@@ -298,7 +298,19 @@ class SkKeyShape(unittest.TestCase):
         self.assertEqual(self.found("https://example.com/" + "sk-" + "lf-deadbeef-cafe-review"), [])
 
     def test_slug_rule_does_not_excuse_a_bearer_token(self):
-        self.assertEqual(self.found("Bearer " + "sk-" + "fake-lowercase-hyphen-token-value"), ["bearer token"])
+        self.assertEqual(self.found("Bearer " + "sk-" + "fake-lowercase-hyphen-token-value"), ["API key"])
+
+    def test_hyphenated_key_outside_a_link_path_alarms(self):
+        key = "sk-" + "fake-lowercase-hyphen-token-value"
+        for text in (key, "the key is " + key + " ok", "\\x41" + key, "dir/" + key,
+                     "https://example.com/ " + key, "https://example.com/a?k=" + key,
+                     "https://example.com/a?next=/" + key, "https://example.com/a#/" + key,
+                     "https://example.com/x-" + key,
+                     "https:///" + key, "http:///a/" + key, "https://:80/" + key, "https://user@/" + key):
+            with self.subTest(text=text):
+                self.assertEqual(self.found(text), ["API key"])
+                self.assertNotIn(key, self.guard.redact(text, []))
+        self.assertEqual(self.found("see https://example.com/" + key + " today"), [])
 
     def test_breach_check_skill_and_agent_count_as_use(self):
         self.assertIn("stack-breach-check", self.guard.OWN_SKILLS)
