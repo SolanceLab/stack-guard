@@ -176,11 +176,19 @@ def last_assistant_text(path):
     return last
 
 
+def slug_token(m):
+    """The whitespace-free token that ends with this match, if it is at most 2 KB long (bounded, so many matches stay linear).
+    A longer token is never treated as a link slug, so the match is still hidden."""
+    lo = max(0, m.end() - 2048)
+    tok = m.string[lo:m.end()].rsplit(None, 1)[-1]
+    return tok if lo == 0 or len(tok) < m.end() - lo else ""
+
+
 def redact(obj, found):
     """Copy of a tool result with every secret-shaped string replaced; kinds go into found."""
     if isinstance(obj, str):
         for kind, rx in SECRET_SHAPES:
-            new = re.sub(rx, lambda m: m[0] if kind == "API key" and SLUG.fullmatch(m.string[:m.end()].rsplit(None, 1)[-1]) else "[REDACTED %s]" % kind, obj)
+            new = re.sub(rx, lambda m: m[0] if kind == "API key" and SLUG.fullmatch(slug_token(m)) else "[REDACTED %s]" % kind, obj)
             if new != obj:
                 found.append(kind)
             obj = new
@@ -216,7 +224,7 @@ def stop(data):
         return
     text = last_assistant_text(data["transcript_path"])
     for kind, rx in SECRET_SHAPES:
-        if any(kind != "API key" or not SLUG.fullmatch(text[:m.end()].rsplit(None, 1)[-1]) for m in re.finditer(rx, text)):
+        if any(kind != "API key" or not SLUG.fullmatch(slug_token(m)) for m in re.finditer(rx, text)):
             print(json.dumps({"decision": "block", "reason": (
                 "stack-guard secret guard: your last reply contains what looks like a %s. "
                 "Do not repeat it. Tell the user now, in one line, that a %s appeared in this chat "

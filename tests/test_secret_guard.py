@@ -242,6 +242,17 @@ class SkKeyShape(unittest.TestCase):
         self.guard.redact(text, found)
         return found
 
+    def test_slug_lookback_is_bounded_and_fails_closed(self):
+        import time
+        many = "".join("https://a.example/sk-abc-def-ghi-jkl-mno-pqr-stu-%d\n" % i for i in range(20000))
+        start = time.time()
+        self.assertEqual(self.found(many), [])
+        self.assertLess(time.time() - start, 5)
+        # a link token longer than the 2 KB lookback is not trusted as a slug
+        self.assertEqual(self.found("https://a.example/" + "a" * 3000 + "/sk-abc-def-ghi-jkl-mno-pqr-stu"), ["API key"])
+        # the match itself pushing the token over the limit is not trusted either
+        self.assertEqual(self.found("https://a.example/sk-abc-" + "z" * 2100), ["API key"])
+
     def test_link_slugs_raise_no_alarm(self):
         for url in ("https://www.tomshardware.com/reviews/sk-hynix-platinum-p41-ssd-review",
                     "https://www.tokopedia.com/shop/sk-ii-facial-treatment-essence-230ml",
