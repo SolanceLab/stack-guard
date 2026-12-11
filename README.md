@@ -86,7 +86,7 @@ Open Claude Code in your project folder and type `/stack-guard`. Add `--audit-on
 
 ## Settings
 
-Four settings: the secret guard (off by default, opt-in), the final-reply check and the daily update check (on), and how long a fix must have been public before it is installed (48 hours). Change them with `/plugin configure stack-guard@solancelab`. Details: [Settings](docs/settings.md).
+Four settings: the secret guard, the final-reply check and the daily update check (all on), and how long a fix must have been public before it is installed (48 hours). Change them with `/plugin configure stack-guard@solancelab`. Details: [Settings](docs/settings.md).
 
 The secret guard hides secret values that show up in tool output and checks the final reply; it does not block commands. To keep Claude Code's Read tool away from secret files, use its own permission deny rules, for example `"permissions": {"deny": ["Read(./.env)", "Read(./.env.*)"]}` in your settings. Those rules cover the Read tool only: a shell command such as cat or grep can still open the file, and nothing here stops that. See [Claude Code settings](https://code.claude.com/docs/en/settings).
 

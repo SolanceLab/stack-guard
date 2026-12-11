@@ -2,11 +2,11 @@
 
 [← back to the README](../README.md)
 
-Four settings (`secret_guard` off by default; `reply_check` and `update_check` on by default; and the fix release age of 48 hours). Change them when you install (`/plugin`), later with `/plugin configure stack-guard@solancelab` or `/config`, or from a terminal install: `claude plugin install stack-guard@solancelab --config secret_guard=true`.
+Four settings (three switches, all on by default, and the fix release age of 48 hours). Change them when you install (`/plugin`), later with `/plugin configure stack-guard@solancelab` or `/config`, or from a terminal install: `claude plugin install stack-guard@solancelab --config reply_check=false`.
 
-| Setting | What it controls |
+| Setting | What turning it off means |
 | --- | --- |
-| `secret_guard` ("Secret guard") | Off by default (opt-in). When turned on, hides secret values in tool output and checks the final reply while stack-guard is in use. When off, both hooks stop before reading anything. |
+| `secret_guard` ("Secret guard") | Both secret-guard hooks stop before they read anything. Nothing is redacted and the final reply is not checked. |
 | `reply_check` ("Final-reply check") | Only the Stop hook stops. It is the one that reads the session's history on this computer (nothing leaves the computer) to check each reply for secret shapes. The output filter keeps working. |
 | `update_check` ("Update check") | No daily request to GitHub for the version number: not at session start, not in `/stack-guard`, not in the daily watch. `version-check` says "Update check is turned off." |
 

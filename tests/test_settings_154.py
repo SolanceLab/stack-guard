@@ -55,7 +55,7 @@ class OptionValues(Base):
             if key in ("min_release_hours",):
                 continue
             self.assertEqual(opt["type"], "boolean", key)
-            self.assertIs(opt["default"], False if key == "secret_guard" else True, key)
+            self.assertIs(opt["default"], True, key)
             self.assertFalse(opt.get("required", False), key)
             self.assertTrue(opt["title"] and opt["description"], key)
             self.assertLessEqual(set(opt), {"type", "title", "description", "default", "required"}, key)

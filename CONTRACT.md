@@ -25,6 +25,5 @@ Named here, never valued. stack-guard needs no key and holds none.
 
 | Name | What it is |
 |---|---|
-| `secret_guard` | Switch, off by default (opt-in) |
-| `reply_check`, `update_check` | Switches, on by default |
+| `secret_guard`, `reply_check`, `update_check` | Switches, on by default |
 | `min_release_hours` | How long a fixed version must be public before the fixer installs it (48) |
