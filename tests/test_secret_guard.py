@@ -236,6 +236,23 @@ class StopHook(unittest.TestCase):
         self.assertEqual(json.loads(bad.stdout)["decision"], "block")
 
 
+
+class KeyAfterEscapeCode(unittest.TestCase):
+    """A key right after an escape code (JSON newline, colour code, %20) is still hidden; a key inside a word is not looked for."""
+
+    def test_escape_prefixes(self):
+        sys.path.insert(0, os.path.dirname(GUARD))
+        self.addCleanup(sys.path.pop, 0)
+        import secret_guard as g
+        key = "sk-ant-api03-" + "FAKE0" * 6
+        for before in ("", "line\\n", "a\\b", "a\\f", "\x1b[32m", "a%20", "\\u000a", "\\x0a"):
+            found = []
+            g.redact(before + key, found)
+            self.assertEqual(found, ["API key"], repr(before))
+        found = []
+        g.redact("/desk-" + "organizer" * 3, found)
+        self.assertEqual(found, [])
+
 if __name__ == "__main__":
     unittest.main()
 

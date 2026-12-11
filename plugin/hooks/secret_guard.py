@@ -12,7 +12,7 @@ import time
 
 SECRET_SHAPES = [
     ("GitHub token", r"(?:ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_]{20,}"),
-    ("API key", r"(?<![A-Za-z0-9_])sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),
+    ("API key", r"(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2})|(?<=\\[nrtbf])|(?<=[0-9;\[]m)|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\x[0-9A-Fa-f]{2}))sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),
     ("Slack token", r"xox[abpr]-[A-Za-z0-9-]{10,}"),
     ("AWS key", r"AKIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[0-9A-Za-z_-]{35}"),
