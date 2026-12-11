@@ -426,12 +426,32 @@ class ReviewFixes(Repos):
     def mcp(self, name):
         write(self.folder, ".mcp.json", json.dumps({"mcpServers": {"m": {"command": "uvx", "args": [name + "=" * 2 + "1.0.0"]}}}))
 
-    def test_windows_task_reads_the_pushed_branch(self):
-        with mock.patch.object(sg, "platform_name", lambda: "windows"):
-            plan = sg.watch_plan("windows", self.folder, "07:30", installing=False)
-        self.assertIn('"--pushed"', plan["cmd_text"])
-        for plat in ("darwin", "linux"):
-            self.assertNotIn("--pushed", sg.watch_plan(plat, self.folder, "07:30", installing=False)["show"])
+    def test_prune_state_drops_old_json_and_cache_keeps_md_and_recent(self):
+        reports = sg.state_dir(self.folder, "reports")
+        cache = sg.state_dir(self.folder, "cache")
+        now = 1_800_000_000.0
+        old = now - 40 * 86400
+        fresh = now - 2 * 86400
+        for name, mtime in (("2026-01-01.json", old), ("2026-01-01.md", old),
+                            ("2026-12-09.json", fresh), ("2026-12-10.json", now)):
+            p = os.path.join(reports, name)
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            os.utime(p, (mtime, mtime))
+        old_c = os.path.join(cache, "old.json")
+        new_c = os.path.join(cache, "new.json")
+        for p, mtime in ((old_c, now - 10 * 86400), (new_c, fresh)):
+            with open(p, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            os.utime(p, (mtime, mtime))
+        with mock.patch.object(sg, "now_ts", lambda: now):
+            sg.prune_state(self.folder)
+        self.assertFalse(os.path.exists(os.path.join(reports, "2026-01-01.json")))
+        self.assertTrue(os.path.exists(os.path.join(reports, "2026-01-01.md")))
+        self.assertTrue(os.path.exists(os.path.join(reports, "2026-12-09.json")))
+        self.assertTrue(os.path.exists(os.path.join(reports, "2026-12-10.json")))
+        self.assertFalse(os.path.exists(old_c))
+        self.assertTrue(os.path.exists(new_c))
 
     @unittest.skipIf(sg.tomllib is None, "dependency names in pyproject.toml need Python 3.11")
     def test_private_name_from_a_folder_that_is_no_project(self):

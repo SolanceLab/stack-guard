@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.11.0
 
 - Daily watch: after a plugin update the script copy updates itself and runs the new version in the same run, not the next morning. The first update to this version still takes effect the following morning, because the older copy does that step.
-- Secret guard: it now also switches on for the `stack-breach-check` skill and the `stack-breach-checker` agent.
+- Daily watch scheduling is now macOS and Linux only (untested Windows Task Scheduler watch code and pre-1.8.1 / v1 legacy migration code were removed; Windows service scanning stays as in 1.10.2, and manual `check` still runs on Windows).
+- Each check now prunes `.stack-guard/reports/*.json` older than 30 days (keeping `.md` reports and the two newest `.json` files) and `.stack-guard/cache/` files older than 7 days.
+- Report: repeated advisories for the same package version across multiple projects are now grouped onto one line (for example `in 12 projects (...)`).
+- Secret guard: off by default (opt-in via `/plugin configure`), stops flagging mid-word `sk-` matches in URLs and text (e.g. `/desk-organizer-...`), removes leftover command-blocker lexer code, and adds `stack-breach-check` / `stack-breach-checker` to its own names.
 - Bun lockfiles (`bun.lock`, `bun.lockb`) are listed in the check and inventory as "listed, packages not parsed", so a bun-only project is no longer left out.
 - The scheduled check (`check --due`) now judges each git project by its pushed default branch (`origin/HEAD`), read from what is already on your computer: nothing is fetched or checked out. The report names the branch and commit it read and the last fetch date (or "unknown"), warns when that date is more than 14 days old, and says when your folder differs. A manual `check` still reads your folders; `check --pushed` reads the pushed branch.
 - Linked git worktrees are no longer counted as separate projects when their main folder is also scanned. The report says how many were not counted. Submodules and plain copied folders are still counted.
@@ -11,7 +14,7 @@
 - A project read a different way than last time (pushed branch, folder, grouped worktree, or only partly) is left out of "fixed" and "new" that day, and the report says how many (malicious releases are always announced). Expect lower totals on the first run: the check changed, nothing was fixed.
 - If a pushed branch cannot be read (no `origin`, `origin/HEAD` not set, a partial clone), the folder is checked instead and the report says so.
 - A secret file committed in several worktrees of one repository is listed once.
-- Some existing daily checks keep reading folders until you run `/stack-guard:watch` again: every Windows task set up before this change, and Mac or Linux entries set up before 1.8.1. New Windows tasks pass `--pushed`.
+- Pre-1.8.1 Mac or Linux daily checks keep reading folders until you run `/stack-guard:watch` again.
 - Notifications count known malicious releases every time, and name them when there is no earlier check to compare with.
 
 ## 1.10.2

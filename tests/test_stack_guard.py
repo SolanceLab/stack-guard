@@ -607,8 +607,9 @@ class WatchTests(Base):
         self.assertIn("--notify", mac["show"])
         lin = sg.watch_plan("linux", self.folder, "07:30")
         self.assertTrue(lin["line"].startswith("30 * * * * "))
-        win = sg.watch_plan("windows", self.folder, "07:30")
-        self.assertIn("/ST", win["install"][0])
+        with self.assertRaises(ValueError) as ctx:
+            sg.watch_plan("windows", self.folder, "07:30")
+        self.assertIn("macOS and Linux", str(ctx.exception))
         with self.assertRaises(ValueError):
             sg.watch_plan("linux", self.folder, "25:00")
 
@@ -792,7 +793,6 @@ class Round3Fixes(Base):
         self.assertEqual(pl["StandardOutPath"], log)
         self.assertEqual(pl["StandardErrorPath"], log)
         self.assertTrue(sg.watch_plan("linux", self.folder, "07:30")["line"].split(" # ")[0].endswith(">> %s 2>&1" % log))
-        self.assertIn("2>&1", sg.watch_plan("windows", self.folder, "07:30")["show"])
 
     def test_symlinked_python_schedules_its_resolved_target(self):
         real = os.path.join(self.home, "realpy", "python3")
@@ -805,13 +805,14 @@ class Round3Fixes(Base):
         self.assertIn(os.path.realpath(real), plan["line"])
         self.assertNotIn(link, plan["line"])
 
-    def test_windows_metacharacters_stay_quoted_or_refuse(self):
-        evil = os.path.join(self.home, "demo&calc&rem")
-        plan = sg.watch_plan("windows", evil, "07:30")
-        self.assertIn('"%s"' % evil, plan["cmd_text"])  # the folder is quoted inside the .cmd file
-        for bad in ("a%PATH%b", 'a"b'):
-            with self.assertRaises(ValueError):
-                sg.watch_plan("windows", os.path.join(self.home, bad), "07:30")
+    def test_windows_watch_returns_unsupported_message(self):
+        with mock.patch.object(sg, "platform_name", lambda: "windows"):
+            code, out = self.run_main("watch-install", self.folder)
+            self.assertEqual(code, 1)
+            self.assertIn("macOS and Linux", out)
+            code, out = self.run_main("watch-remove", self.folder)
+            self.assertEqual(code, 0)
+            self.assertIn("macOS and Linux", out)
 
     def test_nothing_inside_the_folder_is_scheduled(self):
         mine = os.path.join(self.folder, "venv", "bin", "python3")
@@ -1107,50 +1108,6 @@ class Round5Fixes(Base):
         self.assertEqual(os.listdir(agents), [])
         self.assertIn("Removed 1 stack-guard schedule", out)
 
-    # upgrade path: the v1 single schedule goes away when the folder schedule installs
-    def test_install_removes_the_legacy_mac_schedule(self):
-        agents = os.path.join(self.home, "Library", "LaunchAgents")
-        os.makedirs(agents, exist_ok=True)
-        legacy = os.path.join(agents, "dev.stack-guard.watch.plist")
-        with open(legacy, "wb") as f:
-            plistlib.dump({"Label": "dev.stack-guard.watch", "ProgramArguments": ["/usr/bin/python3", "/x/stack_guard.py", "check", "--notify", os.path.abspath(self.folder)]}, f)
-        with mock.patch.object(sg, "run_cmd", lambda a, **k: (0, "")):
-            code, out = self.run_main("watch-install", self.folder, "--yes")
-        self.assertEqual(code, 0)
-        self.assertFalse(os.path.exists(legacy))
-        self.assertEqual(os.listdir(agents), ["dev.stack-guard.watch.%s.plist" % sg.folder_hash(self.folder)])
-
-    def test_install_removes_the_legacy_cron_line(self):
-        sent = []
-
-        def run(args, input_text=None, timeout=30, cwd=None, stderr_out=None):
-            if list(args[1:]) == ["-l"]:
-                return 0, "0 1 * * * keep\n5 8 * * * old %s # dev.stack-guard.watch" % shlex.quote(os.path.abspath(self.folder))
-            sent.append(input_text)
-            return 0, ""
-        with mock.patch.object(sg, "platform_name", lambda: "linux"), mock.patch.object(sg, "run_cmd", run):
-            code, _ = self.run_main("watch-install", self.folder, "--yes")
-        self.assertEqual(code, 0)
-        self.assertNotIn("dev.stack-guard.watch\n", sent[-1])
-        self.assertIn("keep", sent[-1])
-        self.assertIn("# stack-guard watch " + sg.folder_hash(self.folder), sent[0])
-
-    def test_windows_install_deletes_the_legacy_task_and_remove_all_finds_it(self):
-        calls = []
-
-        def run(args, input_text=None, timeout=30, cwd=None, stderr_out=None):
-            calls.append(list(args[1:3]) + ([args[args.index("/TN") + 1]] if "/TN" in args else []))
-            if "/FO" in args:
-                return 0, '"\\dev.stack-guard.watch","08:00","Ready"\nTask To Run: py stack_guard.py check %s\n' % os.path.abspath(self.folder)
-            return 0, ""
-        with mock.patch.object(sg, "platform_name", lambda: "windows"), mock.patch.object(sg, "run_cmd", run):
-            self.run_main("watch-install", self.folder, "--yes")
-            self.assertIn(["/Delete", "/TN", "dev.stack-guard.watch"], [c[:1] + ["/TN", c[2]] if len(c) > 2 else c for c in calls])
-            calls.clear()
-            code, out = self.run_main("watch-remove", "--all")
-        self.assertIn("Found: dev.stack-guard.watch", out)
-        self.assertIn("Removed 1 stack-guard schedule", out)
-
     def test_cron_remove_all_takes_every_stack_guard_line_only(self):
         sent = []
 
@@ -1163,28 +1120,6 @@ class Round5Fixes(Base):
             code, _ = self.run_main("watch-remove", "--all")
         self.assertEqual(code, 0)
         self.assertEqual(sent, ["0 1 * * * keep\n"])
-
-    # 5. Windows wrapper
-    def test_windows_schedule_runs_a_cmd_file_with_spaces_in_its_path(self):
-        spaced = os.path.join(self.tmp, "my home dir")
-        os.makedirs(spaced)
-        with mock.patch.object(sg, "home_dir", lambda: spaced), mock.patch.object(sg, "platform_name", lambda: "windows"), \
-                mock.patch.dict(os.environ, {"APPDATA": ""}):
-            plan = sg.watch_plan("windows", self.folder, "07:30")
-            create = plan["install"][0]
-            self.assertEqual(create[create.index("/TR") + 1], '"%s"' % plan["cmd_file"])
-            self.assertIn("my home dir", plan["cmd_file"])
-            self.assertIn('\\"%s\\"' % plan["cmd_file"], sg.subprocess.list2cmdline(create))  # one quoted argument for schtasks
-            lines = plan["cmd_text"].splitlines()
-            self.assertEqual(lines[0], "@echo off")
-            self.assertTrue(lines[-1].endswith('>> "%s" 2>&1' % plan["log"]))
-            self.assertIn('"%s"' % sg.stable_script_path(), lines[-1])
-            self.assertTrue(lines[1].startswith("if not exist"))
-            self.assertIn("watch-%s.cmd" % sg.folder_hash(self.folder), plan["cmd_file"])
-            self.assertEqual(create[create.index("/TN") + 1], "stack-guard watch " + sg.folder_hash(self.folder))
-            with mock.patch.object(sg, "run_cmd", lambda a, **k: (0, "")):
-                self.assertTrue(sg.apply_plan(plan, False))
-            self.assertEqual(sg.read_text(plan["cmd_file"]), plan["cmd_text"])
 
     # 6/7 small items
     def test_default_time_is_nine(self):
@@ -1251,18 +1186,6 @@ class Round5Fixes(Base):
         inv = sg.build_inventory(self.folder)
         self.assertEqual(inv["too_deep"], [deep + "/x"])
 
-    def test_windows_remove_keeps_the_wrapper_when_the_task_delete_fails(self):
-        plan = sg.watch_plan("windows", self.folder, "09:00", installing=False)
-        os.makedirs(os.path.dirname(plan["cmd_file"]), exist_ok=True)
-        sg.write_file(plan["cmd_file"], plan["cmd_text"])
-        self.addCleanup(lambda: os.path.exists(plan["cmd_file"]) and os.remove(plan["cmd_file"]))
-        with mock.patch.object(sg, "run_cmd", lambda a, **k: (1, "")):
-            self.assertFalse(sg.apply_plan(plan, True))
-        self.assertTrue(os.path.exists(plan["cmd_file"]))
-        with mock.patch.object(sg, "run_cmd", lambda a, **k: (0, "")):
-            self.assertTrue(sg.apply_plan(plan, True))
-        self.assertFalse(os.path.exists(plan["cmd_file"]))
-
     def test_mac_remove_keeps_the_plist_when_bootout_fails(self):
         plan = sg.watch_plan("darwin", self.folder, "09:00", installing=False)
         os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
@@ -1308,31 +1231,9 @@ class Round5HandFixes(Base):
                "packages": [{"ecosystem": "PyPI", "name": "corp-internal", "version": "1.0", "dev": False}], "deploy": []}]}
         self.assertFalse([c for c in sg.public_components(inv) if "corp-internal" in c])
 
-    def test_failed_legacy_cleanup_is_reported_not_installed(self):
-        with mock.patch.object(sg, "apply_plan", lambda plan, dry: True), \
-             mock.patch.object(sg, "remove_legacy", lambda plat, root: False), \
-             mock.patch.object(sg, "stable_script_path", lambda: "/x/stack_guard.py"):
-            out, err = io.StringIO(), io.StringIO()
-            with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-                code = sg.cmd_watch_install(self.folder, "09:00", True, False)
-        self.assertEqual(code, 1)
-        self.assertIn("could not be removed", err.getvalue())
-        self.assertNotIn("Installed.\n", out.getvalue())
-
 
 class ReleaseGateFixes(Base):
     """Final release gate (23 Oct 12:16): never touch another folder's schedule or unrelated cron lines."""
-
-    def test_legacy_schedule_for_another_folder_is_kept(self):
-        agents = os.path.join(self.home, "Library", "LaunchAgents")
-        os.makedirs(agents, exist_ok=True)
-        legacy = os.path.join(agents, "dev.stack-guard.watch.plist")
-        with open(legacy, "wb") as f:
-            plistlib.dump({"Label": "dev.stack-guard.watch", "ProgramArguments": ["/usr/bin/python3", "/x/stack_guard.py", "check", "/somewhere/else"]}, f)
-        with mock.patch.object(sg, "platform_name", lambda: "darwin"), mock.patch.object(sg, "run_cmd", lambda a, **k: (0, "")):
-            code, _ = self.run_main("watch-install", self.folder, "--yes")
-        self.assertEqual(code, 0)
-        self.assertTrue(os.path.exists(legacy))
 
     def test_remove_all_keeps_unrelated_cron_lines(self):
         sent = []
@@ -1355,35 +1256,6 @@ class ReleaseGateFixes(Base):
             self.assertTrue(sg.INDEX_FLAG.match(line), line)
         for env in ("PIP_FIND_LINKS=x", "UV_FIND_LINKS=x", "PIP_NO_INDEX=1"):
             self.assertTrue(sg.private_python_index_settings([tuple(env.split("=", 1))]), env)
-
-
-class PrefixFolders(Base):
-    def test_cron_legacy_for_sibling_folder_with_same_prefix_is_kept(self):
-        sent = []
-        root = os.path.abspath(self.folder)
-
-        def run(args, input_text=None, timeout=30, cwd=None, stderr_out=None):
-            if list(args[1:]) == ["-l"]:
-                return 0, "5 8 * * * old %s # dev.stack-guard.watch" % shlex.quote(root + "2")
-            sent.append(input_text)
-            return 0, ""
-        with mock.patch.object(sg, "platform_name", lambda: "linux"), mock.patch.object(sg, "run_cmd", run):
-            self.run_main("watch-install", self.folder, "--yes")
-        self.assertIn(root + "2", sent[-1])
-
-    def test_windows_legacy_for_sibling_folder_with_same_prefix_is_kept(self):
-        deleted = []
-        root = os.path.abspath(self.folder)
-
-        def run(args, input_text=None, timeout=30, cwd=None, stderr_out=None):
-            if "/FO" in args:
-                return 0, "TaskName: \\dev.stack-guard.watch\nTask To Run: py stack_guard.py check %s2\n" % root
-            if "/Delete" in args and "dev.stack-guard.watch" in args:
-                deleted.append(args)
-            return 0, ""
-        with mock.patch.object(sg, "platform_name", lambda: "windows"), mock.patch.object(sg, "run_cmd", run):
-            self.run_main("watch-install", self.folder, "--yes")
-        self.assertEqual(deleted, [])
 
 
 class NoSecretsInOutput(Base):
@@ -1518,3 +1390,17 @@ class UpdateNotice(Base):
         # stdout may be cp1252 (Windows watch log); a non-ASCII char would crash print
         sg.http_json.latest = "9.9.9"
         sg.update_line().encode("ascii")
+
+    def test_group_findings_collapses_multi_project_duplicates(self):
+        base = {"ecosystem": "npm", "package": "cross-spawn", "version": "7.0.6",
+                "summary": "Command injection", "severity": "CRITICAL", "fixed": ["7.1.0"]}
+        rows = sg.group_findings([
+            dict(base, project="a", id="GHSA-1"), dict(base, project="a", id="GHSA-2"),
+            dict(base, project="b", id="GHSA-1"), dict(base, project="c", id="GHSA-1"),
+            dict(base, project="d", id="GHSA-2"),
+            {"ecosystem": "npm", "package": "lod", "version": "1.0.0", "project": "a",
+             "id": "GHSA-9", "summary": "Solo", "severity": "HIGH", "fixed": []},
+        ])
+        self.assertEqual(len(rows), 2)
+        self.assertIn("**cross-spawn 7.0.6** in 4 projects (`a`, `b`, `c` and 1 more): CRITICAL, 2 advisories", rows[0])
+        self.assertIn("**lod 1.0.0** in `a`: HIGH, 1 advisory", rows[1])

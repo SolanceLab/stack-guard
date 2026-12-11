@@ -121,13 +121,10 @@ class PlanShape(Base):
         self.assertTrue(plan["line"].endswith(mark))
         self.assertEqual(plan["marker"], mark)
 
-    def test_windows_is_unchanged(self):
-        with mock.patch.object(sg, "platform_name", lambda: "windows"):
-            plan = sg.watch_plan("windows", self.folder, "07:30")
-        self.assertNotIn("--due", plan["cmd_text"])
-        self.assertNotIn("--due", plan["show"])
-        self.assertIn("/SC", plan["install"][0])
-        self.assertIn("DAILY", plan["install"][0])
+    def test_windows_watch_not_supported(self):
+        with self.assertRaises(ValueError) as ctx:
+            sg.watch_plan("windows", self.folder, "07:30")
+        self.assertIn("macOS and Linux", str(ctx.exception))
 
 
 class InstallStamp(Base):
@@ -154,11 +151,6 @@ class InstallStamp(Base):
 
     def test_remove_without_stamp_creates_none(self):
         sg.apply_plan(self.plan("darwin"), True)
-        self.assertFalse(os.path.lexists(sg.due_stamp_path(self.folder)))
-
-    def test_windows_install_makes_no_stamp(self):
-        with mock.patch.object(sg, "platform_name", lambda: "windows"):
-            sg.apply_plan(self.plan("windows"), False)
         self.assertFalse(os.path.lexists(sg.due_stamp_path(self.folder)))
 
     def test_remove_drops_stamp_and_reinstall_starts_fresh(self):
@@ -189,108 +181,6 @@ class InstallStamp(Base):
         self.assertIsNone(sg.read_due_stamp(self.folder))
         self.assertIsNone(sg.read_due_stamp(other))
         self.assertTrue(os.path.exists(keep))
-
-
-class OldEntryNotice(Base):
-    def old_plist(self):
-        plan = sg.watch_plan("darwin", self.folder, "07:30")
-        pl = plistlib.loads(plan["content"])
-        args = pl["ProgramArguments"]
-        i = args.index("--due")
-        del args[i:i + 2]
-        pl.pop("RunAtLoad", None)
-        os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
-        with open(plan["file"], "wb") as fh:
-            fh.write(plistlib.dumps(pl))
-        return plan
-
-    def cron_run(self, text):
-        def run(args, input_text=None, timeout=30, cwd=None, stderr_out=None, env=None):
-            if os.path.basename(str(args[0])) == "crontab" and list(args[1:]) == ["-l"]:
-                return 0, text
-            return fake_run(args, input_text, timeout, cwd, stderr_out, env)
-        return run
-
-    def seen(self, *args):
-        code, out = self.run_main(*args)
-        return out, self.report().split("## New since")[0], str(sg.notify_desktop.call_args_list)
-
-    def test_no_entry_no_notice(self):
-        self.assertFalse(sg.old_watch_entry(self.folder))
-        out, rep, note = self.seen("check", self.folder, "--notify")
-        for where in (out, rep, note):
-            self.assertNotIn(sg.OLD_WATCH_NOTE, where)
-
-    def test_old_plist_gives_notice_in_output_and_report_only(self):
-        self.old_plist()
-        self.assertTrue(sg.old_watch_entry(self.folder))
-        out, rep, note = self.seen("check", self.folder, "--notify")
-        self.assertIn(sg.OLD_WATCH_NOTE, out)
-        self.assertIn(sg.OLD_WATCH_NOTE, rep)
-        self.assertNotIn(sg.OLD_WATCH_NOTE, note)
-
-    def test_new_plist_gives_no_notice(self):
-        plan = sg.watch_plan("darwin", self.folder, "07:30")
-        os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
-        with open(plan["file"], "wb") as fh:
-            fh.write(plan["content"])
-        self.assertFalse(sg.old_watch_entry(self.folder))
-        out, rep, _ = self.seen("check", self.folder, "--notify")
-        self.assertNotIn(sg.OLD_WATCH_NOTE, out + rep)
-
-    def test_old_plist_with_due_run_gives_no_notice(self):
-        self.old_plist()
-        out, rep, _ = self.seen("check", "--due", "00:00", "--notify", self.folder)
-        self.assertNotIn(sg.OLD_WATCH_NOTE, out + rep)
-
-    def test_old_plist_without_notify_gives_no_notice(self):
-        self.old_plist()
-        out, rep, _ = self.seen("check", self.folder)
-        self.assertNotIn(sg.OLD_WATCH_NOTE, out + rep)
-
-    def test_broken_plist_is_no_entry(self):
-        plan = sg.watch_plan("darwin", self.folder, "07:30")
-        os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
-        with open(plan["file"], "wb") as fh:
-            fh.write(b"not a plist")
-        self.assertFalse(sg.old_watch_entry(self.folder))
-        self.assertEqual(self.run_main("check", self.folder, "--notify")[0], 0)
-
-    def test_other_folders_old_plist_is_ignored(self):
-        other = os.path.join(self.tmp, "other")
-        os.makedirs(other)
-        plan = sg.watch_plan("darwin", other, "07:30")
-        os.makedirs(os.path.dirname(plan["file"]), exist_ok=True)
-        with open(plan["file"], "wb") as fh:
-            fh.write(plan["content"].replace(b"--due", b"--xxx"))
-        self.assertFalse(sg.old_watch_entry(self.folder))
-
-    def test_linux_crontab(self):
-        new_line = sg.watch_plan("linux", self.folder, "07:30")["line"]
-        old_line = new_line.replace(" --due 07:30", "")
-        self.assertNotIn("--due", old_line)
-        with mock.patch.object(sg, "platform_name", lambda: "linux"):
-            with mock.patch.object(sg, "run_cmd", self.cron_run(old_line + "\n")):
-                self.assertTrue(sg.old_watch_entry(self.folder))
-                out, rep, note = self.seen("check", self.folder, "--notify")
-                self.assertIn(sg.OLD_WATCH_NOTE, out)
-                self.assertIn(sg.OLD_WATCH_NOTE, rep)
-                self.assertNotIn(sg.OLD_WATCH_NOTE, note)
-            for text in (new_line + "\n", "", "# " + old_line + "\n"):
-                with mock.patch.object(sg, "run_cmd", self.cron_run(text)):
-                    self.assertFalse(sg.old_watch_entry(self.folder), text)
-            self.assertFalse(sg.old_watch_entry(self.folder))  # crontab missing: fake_run gives 127
-
-    def test_windows_never_reports(self):
-        self.old_plist()
-        with mock.patch.object(sg, "platform_name", lambda: "windows"):
-            self.assertFalse(sg.old_watch_entry(self.folder))
-
-    def test_note_needs_notify_and_no_due(self):
-        self.old_plist()
-        self.assertIsNone(sg.old_watch_note(True, True, self.folder))
-        self.assertIsNone(sg.old_watch_note(False, False, self.folder))
-        self.assertEqual(sg.old_watch_note(True, False, self.folder), sg.OLD_WATCH_NOTE)
 
 
 if __name__ == "__main__":

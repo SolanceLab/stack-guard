@@ -22,7 +22,7 @@ Made by House of Solance · free for noncommercial use · credit required
 
 stack-guard checks everything you build and run for known security holes, tells you in plain words, and fixes the safe ones once you say yes.
 
-> 🆕 **New in 1.10.2:** on Windows, scheduled tasks whose program sits in a folder with a space (Program Files, a home folder) are no longer reported as missing. Thanks to Cygnus and Aya.
+> 🆕 **New in 1.11.0:** the daily check judges each project by the version you pushed, not whatever branch the folder is on, and stops counting worktree copies as extra projects; an update now runs the same morning. Daily scheduling is now macOS and Linux only.
 
 <table>
 <tr>
@@ -82,11 +82,11 @@ Claude Code or Codex. Node/npm for JavaScript projects. For Python, [`uv`](https
 
 ## Use
 
-Open Claude Code in your project folder and type `/stack-guard`. Add `--audit-only` to change none of your code or packages (it only writes its report). `/stack-guard:watch` sets up a daily check on your own computer; `/stack-guard:inventory` writes a plain list of everything you run. All options: [Using stack-guard](docs/commands.md) · [Updating](docs/updating.md).
+Open Claude Code in your project folder and type `/stack-guard`. Add `--audit-only` to change none of your code or packages (it only writes its report). `/stack-guard:watch` sets up a daily check on macOS or Linux; `/stack-guard:inventory` writes a plain list of everything you run. All options: [Using stack-guard](docs/commands.md) · [Updating](docs/updating.md).
 
 ## Settings
 
-Four settings: the secret guard, the final-reply check and the daily update check (all on), and how long a fix must have been public before it is installed (48 hours). Change them with `/plugin configure stack-guard@solancelab`. Details: [Settings](docs/settings.md).
+Four settings: the secret guard (off by default, opt-in), the final-reply check and the daily update check (on), and how long a fix must have been public before it is installed (48 hours). Change them with `/plugin configure stack-guard@solancelab`. Details: [Settings](docs/settings.md).
 
 The secret guard hides secret values that show up in tool output and checks the final reply; it does not block commands. To keep Claude Code's Read tool away from secret files, use its own permission deny rules, for example `"permissions": {"deny": ["Read(./.env)", "Read(./.env.*)"]}` in your settings. Those rules cover the Read tool only: a shell command such as cat or grep can still open the file, and nothing here stops that. See [Claude Code settings](https://code.claude.com/docs/en/settings).
 

@@ -227,6 +227,14 @@ class StopHook(unittest.TestCase):
         r = run("garbage", "--stop")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
+    def test_mid_word_sk_slug_is_silent_but_query_key_blocks(self):
+        clean = self.stop(self.transcript("https://www.tokopedia.com/shop/desk-organizer-wooden-stand-minimalist"))
+        self.assertEqual((clean.returncode, clean.stdout), (0, ""))
+        key = "sk-" + "proj-" + "aB3d" * 6
+        bad = self.stop(self.transcript("https://example.com/?key=" + key))
+        self.assertEqual(bad.returncode, 0)
+        self.assertEqual(json.loads(bad.stdout)["decision"], "block")
+
 
 if __name__ == "__main__":
     unittest.main()

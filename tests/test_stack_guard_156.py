@@ -218,18 +218,18 @@ class PypiLookupFailsClosed(unittest.TestCase):
                               "private_npm": [], "private_py": list(private_py), "private_index": private_index}]}
 
     def test_no_folder_is_not_proven(self):
-        self.assertFalse(sg.may_look_up_name("PyPI", "requests", None))
+        self.assertIsNone(sg.lookup_source("PyPI", "requests", None))
 
     def test_name_from_the_project_is_looked_up(self):
         sg.build_inventory = lambda f: self.inv(["requests"])
-        self.assertTrue(sg.may_look_up_name("PyPI", "Requests", "/p"))
+        self.assertIsNotNone(sg.lookup_source("PyPI", "Requests", "/p"))
 
     def test_name_not_in_the_project_is_not_looked_up(self):
         sg.build_inventory = lambda f: self.inv(["requests"])
-        self.assertFalse(sg.may_look_up_name("PyPI", "acme-internal", "/p"))
+        self.assertIsNone(sg.lookup_source("PyPI", "acme-internal", "/p"))
 
     def test_private_name_or_private_index_is_not_looked_up(self):
         sg.build_inventory = lambda f: self.inv(["acme-internal"], private_py=["acme-internal"])
-        self.assertFalse(sg.may_look_up_name("PyPI", "acme-internal", "/p"))
+        self.assertIsNone(sg.lookup_source("PyPI", "acme-internal", "/p"))
         sg.build_inventory = lambda f: self.inv(["requests"], private_index=True)
-        self.assertFalse(sg.may_look_up_name("PyPI", "requests", "/p"))
+        self.assertIsNone(sg.lookup_source("PyPI", "requests", "/p"))

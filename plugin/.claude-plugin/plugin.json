@@ -1,6 +1,6 @@
 {
   "name": "stack-guard",
-  "version": "1.10.2",
+  "version": "1.11.0",
   "description": "One-prompt security check and safe fix for everything you build and run with Claude Code.",
   "author": {
     "name": "House of Solance"
@@ -20,8 +20,8 @@
     "secret_guard": {
       "type": "boolean",
       "title": "Secret guard",
-      "description": "Hides secret values that show up in tool output and checks the final reply while stack-guard is in use (both secret-guard hooks). It does not block commands.",
-      "default": true,
+      "description": "Hides secret values that show up in tool output and checks the final reply while stack-guard is in use (both secret-guard hooks). Off by default; turn on to enable. It does not block commands.",
+      "default": false,
       "required": false
     },
     "reply_check": {

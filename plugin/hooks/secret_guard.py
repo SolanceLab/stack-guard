@@ -5,7 +5,6 @@ final reply for them (Stop, --stop). It no longer blocks commands. Both act only
 import json
 import os
 import re
-import secrets
 import shlex
 import stat
 import sys
@@ -13,7 +12,7 @@ import time
 
 SECRET_SHAPES = [
     ("GitHub token", r"(?:ghp_|gho_|ghs_|github_pat_)[A-Za-z0-9_]{20,}"),
-    ("API key", r"sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),
+    ("API key", r"(?<![A-Za-z0-9_])sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}"),
     ("Slack token", r"xox[abpr]-[A-Za-z0-9-]{10,}"),
     ("AWS key", r"AKIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[0-9A-Za-z_-]{35}"),
@@ -65,58 +64,8 @@ def hide_named(m, hidden=None):
     return m.group(1) + quote + "[REDACTED secret value]" + quote
 
 
-# Bash extglob groups, @(a|b) ?(a) +(a) *(a) !(a): judged as a wildcard in their place.
-EXTGLOB_GROUP = re.compile(r"[@?*+!]\([^()]*\)")
-
-
-def unquoted_mask(cmd):
-    """One flag per character: True where the character sits outside single quotes, double quotes and backslash escapes."""
-    mask, quote, esc = [], None, False
-    for ch in cmd:
-        mask.append(quote is None and not esc)
-        if esc:
-            esc = False
-        elif ch == "\\" and quote != "'":
-            esc = True
-        elif quote:
-            if ch == quote:
-                quote = None
-        elif ch in "'\"":
-            quote = ch
-    return mask
-
-
-def protect_extglobs(cmd, groups, nonce):
-    """Swap each unquoted extglob group for a placeholder (innermost first) so the lexer keeps one word. The text is untouched otherwise."""
-    prev = None
-    while prev != cmd:
-        prev, mask = cmd, unquoted_mask(cmd)
-        def take(m):
-            if not mask[m.start()]:
-                return m.group(0)
-            groups.append(m.group(0))
-            return "__XG%s_%d__" % (nonce, len(groups) - 1)
-        cmd = EXTGLOB_GROUP.sub(take, cmd)
-    return cmd
-
-
-def restore_extglobs(tok, groups, normalise, nonce):
-    """Put the groups back as written, or (normalise) as a plain wildcard. Only markers made in this parse (random nonce) count."""
-    mark = re.compile(r"__XG%s_(\d+)__" % nonce)
-    def back(m):
-        i = int(m.group(1))
-        if i >= len(groups):
-            return m.group(0)
-        return "*" if normalise else restore_extglobs(groups[i], groups, False, nonce)
-    return mark.sub(back, tok)
-
-
 def segments_sep(cmd, normalise=False):
-    """Yield (tokens, separator that follows) for each simple command. The words keep their written form; with
-    normalise, each unquoted extglob group in them reads as a plain wildcard."""
-    groups = []
-    nonce = secrets.token_hex(6)
-    cmd = protect_extglobs(cmd, groups, nonce)
+    """Yield (tokens, separator that follows) for each simple command."""
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -129,7 +78,7 @@ def segments_sep(cmd, normalise=False):
             yield seg, t
             seg = []
         else:
-            seg.append(restore_extglobs(t, groups, normalise, nonce))
+            seg.append(t)
     yield seg, ""
 
 
